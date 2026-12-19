@@ -1,18 +1,19 @@
 # muse-glimmer-intel-serve
 
-An OpenAI- and Anthropic-compatible serving stack for **Muse Glimmer 30B** on
+An OpenAI- and Anthropic-compatible serving stack for **Muse Glimmer 1.5 and 1.0 30B** on
 Intel Arc GPUs (SYCL / Level-Zero, 1–2× Arc Pro B70), built oracle-first: a
 deterministic float64 CPU implementation defines the model function exactly, a
 bf16/f16 twin defines the deviation band any correct low-precision kernel must
 stay inside, and every GPU kernel is gated against them.
 
-**Status: it serves, and it has been measured against llama.cpp.** The f64 oracle and its bf16/f16 twins, the DFlash block
+**Status: both versions serve.** The [llama.cpp comparison](docs/comparison.md)
+uses 1.0; the [1.5 results](VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s)
+compare this engine before and after tuning. The f64 oracle and its bf16/f16 twins, the DFlash block
 drafter and the vision tower (Phases 0–3, 5, most of 6); the SYCL engine on two
 Arc Pro B70s with tensor parallelism, a Q8_0 weight tier, int8-DPAS speculative
 drafting and a prewarmed-then-sealed static allocation (7, 8, 10); and the
 three-protocol HTTP frontend with guided JSON, grammar-forced tool recipients
-and image input (9). GGUF ingest and the published benchmark sweep are not
-started.
+and image input (9). GGUF ingest is not started.
 
 ```bash
 ./build.sh --cpu-only                     # g++ only, no oneAPI needed
@@ -88,13 +89,15 @@ tools/spec_baseline.sh            # the acceptance-rate regression baseline
 ## Serving
 
 ```bash
+hf download meta-models/Muse-Glimmer-1.5-30B
+hf download meta-models/Muse-Glimmer-1.5-30B-assistant
 ./build.sh                                # oracle + SYCL engine + the .so
 source /opt/intel/oneapi/setvars.sh
 
 ZES_ENABLE_SYSMAN=1 .venv/bin/python -m serve.server \
-    --model meta-models/Muse-Glimmer-30B \
-    --assistant meta-models/Muse-Glimmer-30B-assistant --q8-assistant \
-    --gpus 2 --max-seq 8192 --vision cpu --port 8123
+    --model meta-models/Muse-Glimmer-1.5-30B \
+    --assistant meta-models/Muse-Glimmer-1.5-30B-assistant --q8-assistant \
+    --gpus 2 --max-seq 65536 --vision cpu --port 8123
 
 curl localhost:8123/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}]}'
@@ -104,15 +107,19 @@ OpenAI Chat Completions / Completions / Responses and Anthropic Messages, SSE
 on all three chat protocols, ATEM tool calling with grammar-forced recipients,
 guided `json_object` / `json_schema`, image and video input, `Reasoning
 strength` control, prefix reuse across turns, cancellation, auth, CORS,
-`/metrics` and request tracing. Measured on two B70s with a BF16 target and a
-Q8 drafter: **17.7 tok/s plain decode, 31–97 tok/s speculative** depending on
-how predictable the text is, retrieval verified at the full 131 072-token
-window, and a footprint that does not move after startup.
-Details and the gate list are in [docs/serving.md](docs/serving.md).
+`/metrics` and request tracing. `./run.sh` starts the 1.5 pair on port 8080
+with `--no-thinking`. For 1.0 use the original repo IDs above, without `1.5-`
+in **both** names.
+
+On two B70s, 1.5 BF16 measured **2,442 tok/s prefill** at 2,048 tokens and
+**18.37 tok/s plain decode**. Adding the Q8 DFlash-2 assistant gave **98 tok/s
+on code**, 157 on a list of primes and 22 on a story (greedy, no thinking).
+See [measurements and prompts](VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s)
+and [serving options](docs/serving.md).
 
 ## The model
 
-`meta-models/Muse-Glimmer-30B` — 29.6 B params, dense causal transformer with a
+The 1.0 and 1.5 targets share a 29.6 B parameter dense causal transformer with a
 ~1.8 B ViT-G/14 perception encoder.
 
 | | |
@@ -123,16 +130,14 @@ Details and the gate list are in [docs/serving.md](docs/serving.md).
 | position encoding | RoPE θ=500000 on **local layers only** — global layers are NoPE |
 | norms | Gemma-style sandwich, zero-centered `(1+w)`; plain `w` on the final norm |
 | head | `20·tanh(0.196116·z / 20)` — pre-scaled, softcapped |
-| vocab / context | 202048 / 131072 |
+| vocab / context | 202048 / 1048576 (1.5), 131072 (1.0) |
 | modalities | text + image + video in, text out (**no audio tower**) |
-| drafter | `-assistant`: DFlash block diffusion, 5 layers, 16-token blocks |
+| drafter | `-assistant`: DFlash-2 (1.5) or DFlash (1.0), 5 layers, 16-token blocks |
 
-Weights load from Hugging Face safetensors or from the official GGUFs
-(`muse-glimmer` main, `clip` mmproj, `dflash` drafter). BF16 weights are
-55.5 GiB and **do** fit two B70s (27.7 GiB/card, 4.2 GiB/card free); with only
-2 KV heads the cache is 13 KiB/token, so even the full 131 K window is under
-0.9 GiB/card. Q8 is the comfortable tier and the one that leaves room for a
-resident drafter. See [the memory budget](docs/plan.md#memory-budget-and-weight-tiers).
+Weights load from Hugging Face safetensors. With CPU vision, BF16
+text weights take 27.2 GiB/card. The two cards split the two KV heads, so
+the global cache grows by 6.5 KiB/token/card. The checkpoint's context length
+is not a promise that every weight tier fits it; see [capacity](docs/serving.md#capacity-and-failing-at-startup).
 
 ## References
 

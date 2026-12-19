@@ -5,10 +5,14 @@ source /opt/intel/oneapi/setvars.sh
 cmake --build build-gpu --target muse-intel-serve      # libmuse-intel-serve.so
 
 ZES_ENABLE_SYSMAN=1 .venv/bin/python -m serve.server \
-    --model meta-models/Muse-Glimmer-30B \
-    --assistant meta-models/Muse-Glimmer-30B-assistant --q8-assistant \
-    --gpus 2 --max-seq 8192 --vision cpu --port 8123
+    --model meta-models/Muse-Glimmer-1.5-30B \
+    --assistant meta-models/Muse-Glimmer-1.5-30B-assistant --q8-assistant \
+    --gpus 2 --max-seq 65536 --vision cpu --port 8123
 ```
+
+Add `--no-thinking` to that command for a server-wide hard disable. For one
+OpenAI-compatible request instead, send `"reasoning_effort": "none"`; Anthropic
+clients can send `"thinking": {"type": "disabled"}`.
 
 Three protocols over one engine: OpenAI Chat Completions, OpenAI Responses,
 Anthropic Messages, plus raw `/v1/completions`, `/v1/models`, `/health` and
@@ -29,19 +33,18 @@ and the KV slope — which for this model is only the 13 global layers, since th
 39 sliding ones hold a fixed `window + chunk` ring whatever the context is. A
 planner that ignores that split gets the slope wrong by 4×.
 
-| configuration | derived `--max-seq` |
+| Glimmer 1.5, two B70s, chunk 2048, CPU vision | derived `--max-seq` |
 |---|---:|
-| BF16 + Q8 drafter, 2 cards | 65 536 |
-| BF16 plain, 2 cards | 131 072 |
-| Q8 + Q8 drafter, 2 cards | 131 072 |
-| Q8 plain, 1 card | 131 072 |
-| BF16 + Q8 drafter + tower on the cards | *refused, with the arithmetic* |
+| BF16 + BF16 drafter | 32 768 |
+| BF16 + Q8 drafter | 131 072 |
+| BF16 plain | 262 144 |
+| Q8 + Q8 drafter | 1 048 576 |
 
-The reserve is measured, not guessed: BF16 + Q8 drafter leaves 2.01 GiB/card
-free at 8192, which puts scratch, oneDNN workspaces and runtime overhead at
-~0.9 GiB/card. The default targets ~1.2 GiB/card of headroom, so it is
-deliberately short of the maximum — `--max-seq 131072` in that configuration
-does prewarm and serve, with 0.36 GiB/card left.
+The planner counts the device-resident projections and replicated embeddings,
+not the entire HF snapshot (the vision tower can live on the CPU). Each shard
+holds one KV head and half of each hidden-state tap. BF16 with a Q8 drafter
+leaves 1.42 GiB/card free at 65 536 and 0.98 GiB/card at 131 072. These are
+allocation limits, not retrieval measurements. 1.0 remains capped at 131 072.
 
 None of this is trusted. The engine prewarms every reachable shape at the
 deepest position it was built for and then seals, so **a configuration that
@@ -113,6 +116,13 @@ known position (`serve/recipient.py`):
 | `required` | `self` + every declared tool, with `self` available only for the FIRST channel, so the turn cannot reason forever instead of calling |
 | `{"function": {"name": X}}` | `self` + `X`, same rule |
 
+`--no-thinking` (or per-request `reasoning_effort: "none"`) composes with this
+grammar by removing `self` from every row. Under `auto`, the otherwise latent
+grammar admits `user` plus every declared tool; under `none` it admits only
+`user`; and required/forced tool choices admit only their tools. The model
+therefore cannot spend or return reasoning tokens, while tool policy remains a
+hard guarantee.
+
 This is a better deal than the sibling engines get. With a `<|tool_call>`-opener
 FSM you can force the model to *start* a call and then watch it invent a name
 that was never declared (gemma4 documents exactly that failure). Here the name
@@ -137,11 +147,21 @@ do around it:
   a failure that looks like a model problem and is not.
 * **Repair tool schemas.** A property with no `type` is inferred rather than
   passed through for the model to guess at.
-* **Reasoning strength.** `low | medium | high | xhigh`, default `high`.
-  `--no-thinking` sets `low` rather than removing the line, because the
-  template always emits one. A system prompt that already carries its own
-  "Reasoning effort:" line wins — the template normalizes it to "strength" and
-  suppresses the kwarg line.
+* **Reasoning strength.** `low | medium | high | xhigh`. The 1.0 template
+  accepts `reasoning_strength` (default `high`). The 1.5 template accepts
+  `reasoning_effort` (default `xhigh`) and emits `8 | 32 | 256 | 512`.
+  The template always emits this line, so an off request renders it as `low`,
+  then the recipient grammar hard-disables the actual `to=self` channel.
+  `--no-thinking` enforces that server-wide; `reasoning_effort: "none"` does it
+  per request; Anthropic `thinking: {"type": "disabled"}` maps to the same
+  policy. `minimal` remains low-strength reasoning rather than off. A system
+  prompt that already carries its own "Reasoning effort:" line still wins in
+  the rendered text, but cannot bypass a no-thinking recipient constraint.
+
+1.5 also supports namespaced and deferred tool definitions, a visible
+`to=commentary` channel before tool calls and a native JSON schema instruction.
+ATEM parameter text retains its leading and trailing newlines when the
+checkpoint specifies `strip: false`.
 
 ## Guided JSON
 
@@ -171,7 +191,10 @@ from the target with that token's mass removed. It is distribution-preserving,
 and at temperature ≤ 0 it collapses to "accept iff the proposal is the target's
 argmax".
 
-Measured, BF16 target + Q8 drafter, two B70s, 8192 context:
+For 1.5 the deterministic proposal is a [DFlash-2 selector path](../ARCHITECTURE.md#glimmer-15-dflash-2),
+not 15 independent argmaxes. See [1.5 measurements](../VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s).
+
+Measured on 1.0, BF16 target + Q8 drafter, two B70s, 8192 context:
 
 | prompt | plain | speculative | accept rate |
 |---|---:|---:|---:|
@@ -201,7 +224,8 @@ reused on a second turn).
 
 The rollback bound is not a performance choice. The 39 sliding layers hold a
 ring of `window + chunk` rows, so appending at position P needs
-`[P - window, P)` intact, which holds only while `P ≥ L - chunk`. Rewinding
+`[P - window, P)` intact, which holds only while `P ≥ L - chunk`. Here `L`
+includes verification rows discarded by a speculative rollback. Rewinding
 further is not slower, it is **wrong**, so the engine re-prefills instead.
 
 Two consequences to state plainly:
@@ -231,13 +255,19 @@ host, and is the bitwise-gated path. `--vision off` refuses media.
 Video containers are decoded through the **ffmpeg binary** — no Python video
 decoder is installed (`pyav`, `decord`, `opencv` and torchvision's reader are
 all absent), and ffmpeg is what all four of them wrap. Sampling is the
-checkpoint's own (2 fps, 96 frames), applied before the processor so it does
-not sample twice. A video can also be sent as an explicit frame list —
+checkpoint's own (2 fps, up to 96 frames on 1.0 or 600 on 1.5), applied
+before the processor so it does not sample twice. A video can also be sent as an explicit frame list —
 `{"type": "video_url", "video_url": {"frames": [...]}}` — which needs no
 decoder and is what the live gate uses. Measured end to end: a 2-second
 `testsrc2` clip comes back described as SMPTE colour bars "timed from
 00:00:00.500 to 00:00:01.500", which is the frames and their order arriving
 intact.
+
+1.5 uses the existing IJ position grid. Videos additionally average each
+2-by-2 patch area before pixel shuffle, so they need one quarter as many
+placeholders as images of the same grid size. The prompt includes the media
+boundaries, group timestamps and frame separators. A two-frame clip has one
+temporal group, so the tower receives the media type explicitly.
 
 `input_audio` returns a capability error. This model has no audio tower, no
 audio config and no audio tensors; answering anyway would be worse than saying

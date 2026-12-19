@@ -266,25 +266,23 @@ extern "C"
         });
     }
 
-    // Vision tower. `pixels` is f64 [npatch, patch_dim] exactly as the
-    // checkpoint processor produces it; `grids` is ngrid triples (t, h, w).
-    // Writes merged features, [npatch / merge_unit, hidden], and returns the
-    // row count (or -1). Runs on the cards or on the host per --vision.
-    int64_t muse_vision_features(void *h, const double *pixels, const int64_t *grids,
-                                 int64_t ngrid, float *out, int64_t out_cap)
+    // Two video frames and a single image both have t=1. The type cannot
+    // be inferred from the patch grid when applying 1.5 video compression.
+    int64_t muse_media_features(void *h, const double *pixels, const int64_t *grids,
+                                int64_t ngrid, const int32_t *video, float *out, int64_t out_cap)
     {
         MUSE_GUARD(-1, {
             Ctx *c = static_cast<Ctx *>(h);
             if (!c->has_vision)
                 throw std::runtime_error("this engine was opened without the vision tower");
             std::vector<muse::vision::Grid> g;
-            int64_t npatch = 0;
+            int64_t rows = 0;
             for (int64_t i = 0; i < ngrid; ++i)
             {
-                g.push_back({grids[i * 3], grids[i * 3 + 1], grids[i * 3 + 2]});
-                npatch += g.back().tokens();
+                g.push_back({grids[i * 3], grids[i * 3 + 1], grids[i * 3 + 2],
+                             video ? video[i] != 0 : grids[i * 3] > 1});
+                rows += c->vcfg.merged_rows(g.back());
             }
-            const int64_t rows = npatch / c->vcfg.merge_unit();
             if (rows * c->cfg.hidden_size > out_cap)
                 throw std::runtime_error("vision output buffer holds " + std::to_string(out_cap) +
                                          " floats, needs " +
@@ -305,6 +303,12 @@ extern "C"
             std::memcpy(out, f.data(), f.size() * sizeof(float));
             return rows;
         });
+    }
+
+    int64_t muse_vision_features(void *h, const double *pixels, const int64_t *grids,
+                                 int64_t ngrid, float *out, int64_t out_cap)
+    {
+        return muse_media_features(h, pixels, grids, ngrid, nullptr, out, out_cap);
     }
 
     // Bind `m` feature rows to `m` absolute token positions. They replace the

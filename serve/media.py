@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import io
+import math
 import shutil
 import subprocess
 import tempfile
@@ -24,6 +26,8 @@ import urllib.request
 from dataclasses import dataclass
 
 import numpy as np
+
+from .chatlib import load_json
 
 MAX_BYTES = 64 * 1024 * 1024
 PATCH = "<|patch|>"
@@ -39,13 +43,16 @@ class Media:
     kind: str                      # "image" | "video"
     pixels: np.ndarray             # f64 [npatch, patch_dim]
     grid: tuple[int, int, int]     # (t, h, w) in patches
+    compression: int = 1
+    group_seconds: float = 0.0
+    framed: bool = False
 
     @property
     def patches(self) -> int:
         return int(self.grid[0] * self.grid[1] * self.grid[2])
 
     def tokens(self, merge_unit: int) -> int:
-        return self.patches // merge_unit
+        return self.patches // (merge_unit * self.compression)
 
 
 def fetch(url: str) -> bytes:
@@ -132,6 +139,9 @@ class Preprocessor:
     def __init__(self, model_dir: str):
         from transformers import AutoImageProcessor
         self.image = AutoImageProcessor.from_pretrained(model_dir)
+        vision = load_json(model_dir, "config.json").get("vision_config", {})
+        self.compression = int(vision.get("video_compression_ratio", 1))
+        self.framed = "video_compression_ratio" in vision
         self.video = None
         self.video_fps, self.video_frames = 2.0, 96
         try:
@@ -154,9 +164,22 @@ class Preprocessor:
             out = self.image(images=[img.convert("RGB")], return_tensors="np")
             px = np.asarray(out["pixel_values"], dtype=np.float64)
             grid = tuple(int(x) for x in np.asarray(out["image_grid_thw"]).reshape(-1)[:3])
-            return Media("image", px, grid)
+            return Media("image", px, grid, framed=self.framed)
 
         return self.cache.get_or_make(raw, make)
+
+    def _video(self, frames: np.ndarray) -> Media:
+        kw = {}
+        # transformers 5.15 reads the extra field but its resize only knows
+        # patch_size * merge_size. Account for the pre-shuffle pool once.
+        if self.compression > 1 and "video_compression_ratio" not in inspect.signature(
+                self.video.resize).parameters:
+            kw["merge_size"] = self.video.merge_size * math.isqrt(self.compression)
+        out = self.video(videos=[frames], return_tensors="np", do_sample_frames=False, **kw)
+        px = np.asarray(out["pixel_values_videos"], dtype=np.float64)
+        grid = tuple(int(x) for x in np.asarray(out["video_grid_thw"]).reshape(-1)[:3])
+        return Media("video", px, grid, self.compression,
+                     self.video.temporal_patch_size / self.video_fps, self.framed)
 
     def video_part(self, url: str) -> Media:
         if self.video is None:
@@ -165,10 +188,7 @@ class Preprocessor:
 
         def make() -> Media:
             frames = decode_video(raw, fps=self.video_fps, max_frames=self.video_frames)
-            out = self.video(videos=[frames], return_tensors="np", do_sample_frames=False)
-            px = np.asarray(out["pixel_values_videos"], dtype=np.float64)
-            grid = tuple(int(x) for x in np.asarray(out["video_grid_thw"]).reshape(-1)[:3])
-            return Media("video", px, grid)
+            return self._video(frames)
 
         return self.cache.get_or_make(raw, make)
 
@@ -189,11 +209,7 @@ class Preprocessor:
                 img = Image.open(io.BytesIO(r))
                 img.load()
                 arr.append(np.asarray(img.convert("RGB"), dtype=np.uint8))
-            frames = np.stack(arr)
-            out = self.video(videos=[frames], return_tensors="np", do_sample_frames=False)
-            px = np.asarray(out["pixel_values_videos"], dtype=np.float64)
-            grid = tuple(int(x) for x in np.asarray(out["video_grid_thw"]).reshape(-1)[:3])
-            return Media("video", px, grid)
+            return self._video(np.stack(arr))
 
         return self.cache.get_or_make(b"".join(raws), make)
 
@@ -216,16 +232,20 @@ def split_parts(messages: list, pre: Preprocessor | None) -> tuple[list, list[Me
         parts = []
         for p in content:
             t = (p or {}).get("type")
-            if t in ("image_url", "image"):
-                url = (p.get("image_url") or {}).get("url") if t == "image_url" else p.get("url")
+            if t in ("image_url", "image", "input_image"):
+                url = p.get("image_url") or p.get("url")
+                if isinstance(url, dict):
+                    url = url.get("url")
                 if not url:
                     raise MediaError("image part with no url")
                 if pre is None:
                     raise MediaError("this server was started without the vision tower")
                 media.append(pre.image_part(url))
                 parts.append({"type": "image"})
-            elif t in ("video_url", "video"):
-                src = (p.get("video_url") or {}) if t == "video_url" else p
+            elif t in ("video_url", "video", "input_video"):
+                src = p.get("video_url") or p
+                if isinstance(src, str):
+                    src = {"url": src}
                 if pre is None:
                     raise MediaError("this server was started without the vision tower")
                 urls = src.get("frames") or p.get("frames")
@@ -257,8 +277,17 @@ def expand_placeholders(text: str, media: list[Media], merge_unit: int) -> str:
         if i < 0:
             raise MediaError("rendered prompt has fewer media placeholders than media parts")
         n = m.tokens(merge_unit)
-        text = text[:i] + marker * n + text[i + len(marker):]
+        replacement = marker * n
+        if m.framed and m.kind == "image":
+            replacement = "<|image_start|>" + replacement + "<|image_end|>"
+        elif m.framed:
+            groups = m.grid[0]
+            body = "<|vid_frame_separator|>".join(
+                f"Time: {j * m.group_seconds:.1f}s" + marker * (n // groups)
+                for j in range(groups))
+            replacement = "<|vid_start|>" + body + "<|vid_end|>"
+        text = text[:i] + replacement + text[i + len(marker):]
         # Resume PAST what was just written, or the next part would find this
         # one's copies.
-        pos = i + len(marker) * n
+        pos = i + len(replacement)
     return text

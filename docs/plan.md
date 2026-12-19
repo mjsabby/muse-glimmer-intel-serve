@@ -384,8 +384,9 @@ grammar-forced tool names, trace dumps) and retarget the model-specific parts.
 - **Reasoning**: `Reasoning strength: low|medium|high|xhigh` in the system block,
   default `high`. Surface as `reasoning_content` (chat), `thinking` blocks
   (Anthropic), `reasoning` items (Responses); never leak into `content`.
-  `--no-thinking` sets `low` rather than removing the line — the template always
-  emits one.
+  The template always emits its strength line, so off renders as `low`, while
+  `--no-thinking` (or a per-request `none`) removes `self` from the recipient
+  grammar and therefore hard-disables the actual reasoning channel.
 - **Tool-call forcing**: the generation prompt is bare `<|start|>assistant` and
   the model emits ` to=<recipient>` itself. So `tool_choice` maps onto a
   recipient-token grammar: `required` clamps the recipient to the declared tool

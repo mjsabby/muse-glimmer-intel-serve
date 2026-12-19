@@ -80,16 +80,8 @@ def to_openai_messages(body: dict) -> list:
 
 
 def to_openai_tools(body: dict):
-    tools = []
-    for t in body.get("tools") or []:
-        if t.get("type") != "function":
-            continue                       # hosted tool types this server has no way to run
-        fn = t.get("function", t)
-        tools.append({"type": "function",
-                      "function": {"name": fn.get("name"),
-                                   "description": fn.get("description", ""),
-                                   "parameters": fn.get("parameters") or {}}})
-    return chatlib.sanitize_tools(tools) if tools else None
+    return chatlib.sanitize_tools([t for t in body.get("tools") or []
+                                  if t.get("type") in ("function", "namespace")])
 
 
 def to_openai_body(body: dict) -> dict:

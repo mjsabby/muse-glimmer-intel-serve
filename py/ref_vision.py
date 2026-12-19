@@ -18,7 +18,9 @@ additionally routes reductions and transcendentals through the oracle's kernels.
 """
 
 import argparse
+import inspect
 import json
+import math
 import os
 import sys
 
@@ -161,11 +163,21 @@ def load_model(a, cfg, snap):
     return build_vision_streamed(snap, cfg, with_text=bool(getattr(a, "ids", None)))
 
 
-def run_tower(a, model, pixel_values, grid_thw):
-    """Tower + adapter + projection + norm, dumped. Images and video take the
-    same path here on purpose: `get_video_features` is `get_image_features`
-    with a t > 1 grid, so anything that only works for t == 1 is a bug in the
-    grid handling and this is where it shows."""
+def run_tower(a, model, pixel_values, grid_thw, pool=1):
+    """Tower + adapter + projection + norm, dumped."""
+    if pool > 1:
+        # The pinned HF implementation predates 1.5's video-only pooling.
+        vt = model.model.vision_tower
+        shuffle = vt.pixel_shuffle
+
+        def pool_then_shuffle(x, grid):
+            t, h, w = grid[0].tolist()
+            frames = x.view(t, h, w, -1).permute(0, 3, 1, 2)
+            pooled = torch.nn.functional.avg_pool2d(frames, pool)
+            return shuffle(pooled.permute(0, 2, 3, 1).reshape(-1, x.shape[-1]),
+                           grid.new_tensor([[t, h // pool, w // pool]]))
+
+        vt.pixel_shuffle = pool_then_shuffle
     with torch.inference_mode():
         tower = model.model.vision_tower(pixel_values=pixel_values, grid_thw=grid_thw)
         feats = model.model.vision_adapter(tower.last_hidden_state)
@@ -183,10 +195,7 @@ def main():
     p.add_argument("--images", nargs="+",
                    help="image files, or SYNTH:H,W[:seed] for a deterministic test image")
     p.add_argument("--video", default=None, metavar="FRAMES,H,W[,SEED]",
-                   help="a synthetic video instead of images: FRAMES frames of HxW. "
-                        "Routes through MuseGlimmerVideoProcessor and the SAME tower "
-                        "(get_video_features just calls get_image_features), so the only "
-                        "thing that changes is a grid with t > 1")
+                   help="a synthetic video instead of images: FRAMES frames of HxW")
     p.add_argument("--out", required=True)
     p.add_argument("--pure", action="store_true")
     p.add_argument("--fixed-reduce", action="store_true")
@@ -219,6 +228,7 @@ def main():
 
     from PIL import Image
 
+    pool = 1
     if a.video:
         # t > 1: temporal_patch_size 2 pairs frames, so FRAMES frames give
         # t = FRAMES / 2. The tower is the same one; the grid is not.
@@ -230,7 +240,11 @@ def main():
         rng = np.random.default_rng(seed)
         frames = rng.integers(0, 256, (nfr, vh, vw, 3), dtype=np.uint8)
         vp = AutoVideoProcessor.from_pretrained(snap, local_files_only=True)
-        batch = vp(videos=[frames], return_tensors="pt", do_sample_frames=False)
+        pool = math.isqrt(getattr(cfg.vision_config, "video_compression_ratio", 1))
+        kw = {}
+        if pool > 1 and "video_compression_ratio" not in inspect.signature(vp.resize).parameters:
+            kw["merge_size"] = vp.merge_size * pool
+        batch = vp(videos=[frames], return_tensors="pt", do_sample_frames=False, **kw)
         video_pixels = batch["pixel_values_videos"].to(torch.float64)
         video_grid = batch["video_grid_thw"]
     if not a.video and not a.images:
@@ -259,7 +273,7 @@ def main():
     write_f64(os.path.join(a.out, "pixel_values.bin"), pixel_values.numpy())
 
     model = load_model(a, cfg, snap)
-    tower_out, feats = run_tower(a, model, pixel_values, grid_thw)
+    tower_out, feats = run_tower(a, model, pixel_values, grid_thw, pool)
 
     # optional end-to-end: the same features scattered into inputs_embeds at the
     # image placeholders, then the text stack
@@ -271,11 +285,10 @@ def main():
         n_ph = sum(1 for i in ids if i in (cfg.image_token_id, cfg.video_token_id))
         assert n_ph == feats.shape[0], (
             f"{n_ph} placeholder tokens in --ids but {feats.shape[0]} vision features")
-        # Video goes in as pixel_values_videos/video_grid_thw and is masked at
-        # video_token_id. `get_video_features` is `get_image_features`, so the
-        # tower output is the same either way — but the SCATTER is keyed on the
-        # placeholder id, and handing video pixels in through the image
-        # argument scatters nothing ("tokens: 0, features: 48").
+        if pool > 1:
+            # 5.15 would split the pooled output at the uncompressed length.
+            model.model.get_video_features = lambda *_: MG.BaseModelOutputWithPooling(
+                pooler_output=(feats,))
         media = ({"pixel_values_videos": pixel_values, "video_grid_thw": grid_thw}
                  if a.video else
                  {"pixel_values": pixel_values, "image_grid_thw": grid_thw})

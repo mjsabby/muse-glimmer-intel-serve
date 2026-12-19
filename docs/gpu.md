@@ -178,14 +178,13 @@ for prefill and decode.
 | o_proj, mlp_down | columns (input dim) | each shard makes a partial `[H, n]` → all-reduce |
 | lm_head | rows (vocab) | multiplier and softcap are elementwise and commute with the split |
 | norms, embedding | replicated | 13 KB each; a broadcast costs more than the duplicate |
-| k_proj, v_proj, KV cache | replicated | see below |
+| k_proj, v_proj, KV cache | by KV head when divisible | each shard needs only its GQA groups |
 
-**KV is replicated, not sharded.** Muse Glimmer has 2 KV heads and the tiny gate
-model has 1, so sharding by KV head either fails or needs a second code path.
-Replicating costs 3.4 MB per layer per shard and ~0.7% duplicated work. Each
-shard still runs attention only for its own q heads — `k_attention` takes a
-global head offset, because the GQA group index has to come from the global head
-number while the cache holds all heads.
+On two shards the 30B stores one KV head per shard and indexes it locally.
+The single-KV-head tiny model still replicates the cache, so its GQA group
+index uses the global query-head offset. Splitting the real model's cache
+halved its size with identical prefill and decode logits at the eight tested
+lengths from 1 to 4099.
 
 The residual stream is replicated on every shard, which is what the replicated
 embedding buys: no broadcast after the lookup, and every replicated op
@@ -226,15 +225,21 @@ peer path at two points in startup, which is how the bimodality was found.
 
 ### Memory
 
-27.36 GiB of weights per card, against 31.89 GiB physical and ~30 GiB usable.
-Replicating the embedding and the KV projections costs ~1.4 GiB per card over a
-layer split, and buys both cards streaming concurrently.
+27.20 GiB of BF16 target weights per card, against 31.89 GiB physical. With
+two shards and a 2048-token chunk:
 
 | context | KV total | per card | fits |
 |---|---:|---:|---|
-| 4 096 | 0.26 GiB | 0.13 | yes |
-| 32 768 | 0.97 GiB | 0.49 | yes |
-| 131 072 (full window) | 3.41 GiB | 1.71 | yes |
+| 4 096 | 0.20 GiB | 0.10 | yes |
+| 65 536 | 0.96 GiB | 0.48 | yes |
+| 131 072 | 1.78 GiB | 0.89 | yes |
+
+For the current [1.5 measurements](../VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s),
+prefill loads eight adjacent token columns together for sandwich RMSNorm,
+transposes the partial sums in local memory for the original f64 reduction,
+and folds the post-norm into the residual add. Full-width projection outputs
+land directly in the exchange slots. Both peer reads must finish before the
+next projection may overwrite a slot.
 
 ## Measured, 30B BF16, two cards
 
@@ -371,7 +376,7 @@ exact kernel and the exact contract.
 target and runs one drafting round after prefill: `block_size - 1` = **15
 proposals** from a block of an anchor plus 15 MASK tokens.
 
-Verified against the **f64 oracle**, not just the twin — on the tiny model and
+For 1.0, verified against the **f64 oracle**, not just the twin — on the tiny model and
 on the real 30B, all 15 proposed tokens identical, on one card and on two.
 
 The drafter is a different model with conventions that are each a way to be
@@ -393,10 +398,23 @@ through the forward pass (after each layer's final residual) rather than
 recomputed. `h` is replicated across shards, so every shard captures its own
 tap and the taps need no exchange.
 
-`encoder.fc` is `[H, taps·H]`. Concatenating the taps into an `[n, taps·H]`
+`encoder.fc` (`fc` on 1.5) is `[H, taps·H]`. Concatenating the taps into an `[n, taps·H]`
 buffer is the obvious reading of the reference and it grows with the prompt, so
 instead the fc is kept as `taps` separate `[H, H]` blocks and accumulated —
 each block column-sharded on its input, one all-reduce at the end.
+
+On both versions a per-layer ring stores already projected, rotated context
+keys and the corresponding values. Only fresh target rows pass through the
+encoder and KV projections. A rewind invalidates the suffix; if it exposes
+rows older than this ring, the larger tap ring rebuilds the window.
+Neither the anchor nor the masks are cached as target context.
+
+On 1.5 the dynamic convolutions run on the GPUs. Each shard returns the
+top 16 candidates per 512-token vocabulary tile rather than the entire head.
+The host merges those shortlists and scores only the live predecessor row
+of the [DFlash-2 selector](../ARCHITECTURE.md#glimmer-15-dflash-2), using
+the memory-mapped codebooks. The full verification logits still reach the
+ordinary sampler, transposed on the device during softcapping.
 
 ### Speculative decoding (`--draft-rounds N`)
 
@@ -589,8 +607,11 @@ with and still allocate on the next one — which, for a served model sitting at
 
 Three changes close it:
 
-1. **Prefill GEMM widths are bucketed** to powers of two (`row_bucket`, the
-   same trick the drafter's context already used). A GEMM's output columns are
+1. **Prefill GEMM widths are bucketed** by `prefill_bucket`: a compact
+   16-column path for verification, then 64, 128, 192, 256, 384, 512, 768,
+   1024, 1536, 2048. The bucket is also the physical stride. The batched
+   matmul cache keys include the input strides because equal tile dimensions
+   can now refer to different layouts. A GEMM's output columns are
    independent, so computing a few extra and never reading them changes no
    result — and it collapses the reachable shape set from "one per prompt
    length" to `log2(chunk)`. Below the arithmetic-intensity knee it is nearly
@@ -641,8 +662,8 @@ What is already saving VRAM:
 
 * **Sliding-window KV ring.** The 39 sliding layers hold `sliding_window +
   chunk` rows, not `max_seq` — their cache is independent of context length.
-  Only the 13 global layers grow, and at 2 KV heads that is 1 KiB per layer per
-  token, so the full 131 072 window costs 1.71 GiB/card.
+  Only the 13 global layers grow, by 512 bytes per layer per token per card
+  with two shards.
 * **No S-sized attention scratch on the text path.** The exact kernels carry the
   online softmax in registers, so there is no per-work-group score buffer and
   therefore no SLM-bound context ceiling. (gemma4 hit exactly that: their global
@@ -671,7 +692,7 @@ assumed:
 * **oneDNN Q8 matmul.** See the Q8 section — grouped scales are unsupported in
   this build.
 
-## How much context fits
+## How much context fits (historical 1.0 runs, before KV sharding)
 
 Measured end to end — prefilled and decoded, not just allocated. `--flash-decode`
 is required past ~2K (see below); `--ids-file` reads long prompts, which exceed
@@ -700,11 +721,9 @@ cannot come from memorization:
 12 of 12, the last three at 111 s of prefill each. Until this existed the
 131 072 claim was "it prefills and decodes", which is a different claim.
 
-The drafter row is now measured rather than estimated: a BF16 target with a Q8
-drafter prewarms and serves at the **full 131 072**, leaving 0.36 GiB/card. The
-serving frontend's capacity planner still defaults that configuration to 65 536,
-because it targets ~1.2 GiB/card of headroom rather than the last byte; pass
-`--max-seq 131072` to take it.
+The historical BF16 target with a Q8 drafter prewarmed and served at the
+**full 131 072**, leaving 0.36 GiB/card. See the [current capacity
+planner](serving.md#capacity-and-failing-at-startup) for the sharded layout.
 
 So **the 30B runs its full 131 072-token window on two cards, on either tier** —
 114.7 s to prefill 131 072 tokens. The KV cache is only 3.56 GiB there, because
@@ -719,8 +738,9 @@ But the drafter's own attention is sliding-window 2048 and its block sits at
 `pos0 == n`, so any context position older than `n − window` is masked out and
 contributes **exactly zero**. Truncating to that window is therefore
 arithmetically identical to the reference, not an approximation — and it lets
-the taps live in a `window + chunk` ring exactly like the KV cache, at a
-**constant 272 MB per shard** regardless of context.
+the taps live in a `window + chunk` ring exactly like the KV cache. Saving
+only each shard's encoder input columns now costs **136 MB per shard** at
+chunk 2048 regardless of context.
 
 Two consequences of the truncation, both load-bearing: a key ROW is no longer
 its absolute position, so the drafter's rope and its attention mask both take a

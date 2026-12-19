@@ -116,9 +116,10 @@ class Runner:
                           "no markdown fences.")
         return messages
 
-    def build(self, messages: list, tools, reasoning: str):
+    def build(self, messages: list, tools, reasoning: str, response_format=None):
         msgs, media = split_parts(messages, self.pre)
-        text = chatlib.render(self.tok, msgs, tools=tools, reasoning=reasoning)
+        text = chatlib.render(self.tok, msgs, tools=tools, reasoning=reasoning,
+                              response_format=response_format)
         if media:
             text = expand_placeholders(text, media, self.eng.merge_unit)
         ids = chatlib.encode(self.tok, text)
@@ -142,14 +143,14 @@ class Runner:
             return                      # same pictures, already bound
         pixels = np.concatenate([m.pixels for m in media], axis=0)
         grids = [m.grid for m in media]
-        feats = self.eng.vision_features(pixels, grids)
+        feats = self.eng.vision_features(pixels, grids, [m.kind == "video" for m in media])
         self.eng.set_vision_embeds(feats, positions)
         # Text-only reuse of a cache that has images pinned into it is fine
         # (the positions are part of the prompt), but a DIFFERENT image at the
         # same positions is not, so the key gates the reuse.
         self._media_key = key
 
-    def params(self, body: dict, tools) -> GenParams:
+    def params(self, body: dict, tools, *, allow_reasoning: bool = True) -> GenParams:
         d, sd = self.defaults, self.sampling_defaults
         temp = body.get("temperature")
         sample = SampleParams(
@@ -174,7 +175,8 @@ class Runner:
             schema = ((rf.get("json_schema") or {}).get("schema")
                       or rf.get("schema") or {})
         try:
-            recipients = recipients_for(body.get("tool_choice"), tools)
+            recipients = recipients_for(body.get("tool_choice"), tools,
+                                        allow_reasoning=allow_reasoning)
         except ValueError as e:
             raise ApiError(str(e))
         return GenParams(
@@ -193,9 +195,17 @@ class Runner:
     def stream(self, messages, body):
         """Yield generation events. Holds the lock for the whole request."""
         tools = chatlib.sanitize_tools(body.get("tools"))
-        reasoning = reasoning_of(body, self.defaults)
-        params = self.params(body, tools)
-        messages = self.inject_format(messages, params)
+        reasoning, allow_reasoning = reasoning_policy(body, self.defaults)
+        params = self.params(body, tools, allow_reasoning=allow_reasoning)
+        # Don't let unconstrained commentary prefix a guided JSON answer.
+        if ((params.json_mode or params.json_schema is not None) and params.recipients is None
+                and '"commentary"' in self.tok.chat_template):
+            params.recipients = (["self", "user", *chatlib.tool_names(tools)], False)
+        fmt = None
+        if params.json_schema is not None and "response_format" in self.tok.chat_template:
+            fmt = {"type": "json_schema", "json_schema": {"schema": params.json_schema}}
+        else:
+            messages = self.inject_format(messages, params)
         with self.lock:
             if getattr(self.defaults, "no_prefix_reuse", False):
                 # Strict-reproducibility mode. Reuse is not WRONG (a reused
@@ -206,7 +216,7 @@ class Runner:
                 # prompt was already resident. Anyone who needs "the same
                 # request always returns the same bytes" wants this off.
                 self.eng.reset()
-            ids, media, text = self.build(messages, tools, reasoning)
+            ids, media, text = self.build(messages, tools, reasoning, fmt)
             if len(ids) + params.max_tokens > self.eng.max_seq:
                 raise ApiError(
                     f"prompt is {len(ids)} tokens and max_tokens is {params.max_tokens}, "
@@ -244,19 +254,32 @@ class Runner:
             self.stats[k] += s.get(k, 0)
 
 
-def reasoning_of(body: dict, defaults) -> str:
-    """`Reasoning strength` for this request.
+def reasoning_policy(body: dict, defaults) -> tuple[str, bool]:
+    """Return (template strength, whether `to=self` reasoning is allowed).
 
-    --no-thinking sets `low` rather than removing the line: the template always
-    emits one, so "off" is a strength, not an absence."""
+    The checkpoint template only accepts four strengths and always emits its
+    line, so an off request still renders as `low`. The actual hard guarantee is
+    the recipient grammar: with the boolean false, generation cannot address a
+    channel to `self` at all. The server flag is authoritative; per-request
+    `none`/`off` provides the same behavior without it.
+    """
     r = body.get("reasoning_effort") or body.get("reasoning_strength")
+    if not r and isinstance(body.get("chat_template_kwargs"), dict):
+        r = body["chat_template_kwargs"].get("reasoning_effort")
     if isinstance(body.get("reasoning"), dict):
         r = body["reasoning"].get("effort") or r
+    if getattr(defaults, "no_thinking", False) or r in ("none", "off"):
+        return "low", False
     if r in chatlib.REASONING_LEVELS:
-        return r
-    if r in ("minimal", "none"):
-        return "low"
-    return "low" if getattr(defaults, "no_thinking", False) else defaults.reasoning
+        return r, True
+    if r == "minimal":
+        return "low", True
+    return defaults.reasoning, True
+
+
+def reasoning_of(body: dict, defaults) -> str:
+    """The checkpoint-compatible strength portion of :func:`reasoning_policy`."""
+    return reasoning_policy(body, defaults)[0]
 
 
 def _trace(dirname: str, payload: dict) -> None:
@@ -556,9 +579,10 @@ def build_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--no-prefix-reuse", action="store_true",
                     help="drop the KV cache between requests: slower on follow-up turns, "
                          "but the answer then depends only on the prompt")
-    ap.add_argument("--reasoning", choices=list(chatlib.REASONING_LEVELS), default="high")
+    ap.add_argument("--reasoning", choices=list(chatlib.REASONING_LEVELS),
+                    help="default: checkpoint setting (high on 1.0, xhigh on 1.5)")
     ap.add_argument("--no-thinking", action="store_true",
-                    help="set Reasoning strength: low (the template always emits a line)")
+                    help="hard-disable to=self reasoning channels (the template line uses low)")
     ap.add_argument("--verbose", action="store_true")
 
 
@@ -580,7 +604,7 @@ def resolve_max_seq(a) -> None:
         a.max_seq = chatlib.auto_max_seq(
             a.model, gpus=a.gpus, q8=a.q8, assistant=a.assistant,
             q8_assistant=a.q8_assistant, vision_on_card=(a.vision == "gpu"),
-            chunk=a.chunk)
+            chunk=a.chunk, shards=a.shards)
     except ValueError as e:
         raise SystemExit(f"[serve] {e}")
     print(f"[serve] --max-seq {a.max_seq} (derived; pass --max-seq to override)",
@@ -589,6 +613,7 @@ def resolve_max_seq(a) -> None:
 
 def make_runner(a) -> Runner:
     tok = chatlib.load_tokenizer(a.model)
+    a.reasoning = a.reasoning or chatlib.default_reasoning(tok)
     rt = ResponseTemplate.load(a.model)
     place = {"gpu": VISION_GPU, "cpu": VISION_CPU, "off": VISION_OFF}[a.vision]
     eng = Engine(a.model, revision=a.revision, assistant=a.assistant, gpus=a.gpus,
@@ -612,7 +637,8 @@ def make_runner(a) -> Runner:
               file=sys.stderr)
     print(f"[serve] {a.model} | max_seq {a.max_seq} | chunk {a.chunk} | "
           f"{'Q8' if a.q8 else 'BF16'} | vision {a.vision} | "
-          f"spec {'on' if eng.spec_block > 1 else 'off'}", file=sys.stderr)
+          f"spec {'on' if eng.spec_block > 1 else 'off'} | "
+          f"reasoning {'off' if a.no_thinking else a.reasoning}", file=sys.stderr)
     return runner
 
 

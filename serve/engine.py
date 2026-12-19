@@ -91,9 +91,9 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.muse_forward_all.argtypes = [P, ctypes.POINTER(I32), I64, ctypes.POINTER(F32)]
     lib.muse_draft.restype = I64
     lib.muse_draft.argtypes = [P, I32, ctypes.POINTER(I32), I64]
-    lib.muse_vision_features.restype = I64
-    lib.muse_vision_features.argtypes = [P, ctypes.POINTER(F64), ctypes.POINTER(I64), I64,
-                                         ctypes.POINTER(F32), I64]
+    lib.muse_media_features.restype = I64
+    lib.muse_media_features.argtypes = [P, ctypes.POINTER(F64), ctypes.POINTER(I64), I64,
+                                        ctypes.POINTER(I32), ctypes.POINTER(F32), I64]
     lib.muse_set_vision_embeds.restype = ctypes.c_int
     lib.muse_set_vision_embeds.argtypes = [P, ctypes.POINTER(F32), I64, ctypes.POINTER(I64)]
     lib.muse_timings.argtypes = [P, ctypes.POINTER(F64)]
@@ -135,6 +135,7 @@ class Engine:
         # The token ids currently in the cache, so the next request can find
         # its longest common prefix without re-deriving one from the text.
         self.cached_ids: list[int] = []
+        self._reuse_floor = 0
 
     # ------------------------------------------------------------------ state
     def close(self) -> None:
@@ -157,6 +158,7 @@ class Engine:
         the caller's to manage, and serve.server.Runner does it per request."""
         self.L.muse_reset(self.h)
         self.cached_ids = []
+        self._reuse_floor = 0
 
     def free_mem(self) -> list[int]:
         return [int(self.L.muse_free_mem(self.h, d)) for d in range(self.gpus)]
@@ -172,6 +174,14 @@ class Engine:
         a = np.ascontiguousarray(ids, dtype=np.int32)
         return a, a.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
 
+    def _record_forward(self, ids: np.ndarray, length: int) -> None:
+        if length < 0:
+            raise RuntimeError(self.L.muse_last_error().decode())
+        self.cached_ids.extend(ids.tolist())
+        if self.window > 0:
+            # Even rejected verification rows overwrote physical ring slots.
+            self._reuse_floor = max(self._reuse_floor, length - self.chunk)
+
     def forward(self, ids, logits: np.ndarray | None = None) -> np.ndarray:
         """Append ids at the current cache length; returns the LAST row's
         logits (a view of a reused buffer)."""
@@ -179,9 +189,7 @@ class Engine:
         arr, ptr = self._ids_arg(ids)
         n = self.L.muse_forward(self.h, ptr, arr.size,
                                 out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-        if n < 0:
-            raise RuntimeError(self.L.muse_last_error().decode())
-        self.cached_ids.extend(int(x) for x in arr)
+        self._record_forward(arr, n)
         return out
 
     def forward_all(self, ids) -> np.ndarray:
@@ -191,9 +199,7 @@ class Engine:
             raise ValueError(f"forward_all over {arr.size} rows, engine holds {self.spec_block}")
         n = self.L.muse_forward_all(self.h, ptr, arr.size,
                                     self._all.ctypes.data_as(ctypes.POINTER(ctypes.c_float)))
-        if n < 0:
-            raise RuntimeError(self.L.muse_last_error().decode())
-        self.cached_ids.extend(int(x) for x in arr)
+        self._record_forward(arr, n)
         return self._all[:arr.size * self.vocab].reshape(arr.size, self.vocab)
 
     def draft(self, anchor: int) -> list[int]:
@@ -222,11 +228,10 @@ class Engine:
         been overwritten by newer ones. Appending at position P then needs
         [P - window, P) intact, which holds only while P >= L - chunk.
 
-        So: rewinding by more than one chunk is not a slower path, it is a
-        WRONG one, and the caller re-prefills instead. (The 13 global layers
-        are linear and would have been fine; the sliding ones are the bound.)
+        L is the high-water mark, not the logical length after speculative
+        rollback. A rewind below that floor needs a cold prefill.
         """
-        return self.chunk if self.window > 0 else self.cache_len
+        return max(0, self.cache_len - self._reuse_floor) if self.window > 0 else self.cache_len
 
     def reuse_prefix(self, ids: list[int]) -> int:
         """Set the cache up to serve `ids`, reusing what is already there.
@@ -239,33 +244,37 @@ class Engine:
         limit = min(len(self.cached_ids), len(ids) - 1)
         while keep < limit and self.cached_ids[keep] == ids[keep]:
             keep += 1
-        if keep == 0:
-            self.reset()
-            return 0
         # Rewinding further than the ring can serve would attend over rows
         # that newer positions have already overwritten: silently wrong, not
         # slow. Re-prefill instead.
-        if self.cache_len - keep > self.safe_rollback_depth():
+        if keep == 0 or keep < self._reuse_floor:
             self.reset()
             return 0
         self.rollback(keep)
         return keep
 
     # ---------------------------------------------------------------- vision
-    def vision_features(self, pixels: np.ndarray, grids: list[tuple[int, int, int]]) -> np.ndarray:
-        """pixels f64 [npatch, patch_dim] -> features f32 [npatch/merge, hidden]."""
+    def vision_features(self, pixels: np.ndarray, grids: list[tuple[int, int, int]],
+                        video: list[bool] | None = None) -> np.ndarray:
+        """pixels f64 [npatch, patch_dim] -> features f32 [merged rows, hidden]."""
         px = np.ascontiguousarray(pixels, dtype=np.float64)
         g = np.ascontiguousarray(np.array(grids, dtype=np.int64).reshape(-1, 3))
+        flags = np.ascontiguousarray(video if video is not None else g[:, 0] > 1, dtype=np.int32)
+        if flags.size != len(g):
+            raise ValueError("expected one media type per grid")
         npatch = int(sum(int(t) * int(h) * int(w) for t, h, w in g))
+        if px.size != npatch * self.patch_dim:
+            raise ValueError("pixel array does not match patch grid")
         rows = npatch // self.merge_unit
         out = np.empty(rows * self.hidden, dtype=np.float32)
-        m = self.L.muse_vision_features(
+        m = self.L.muse_media_features(
             self.h, px.ctypes.data_as(ctypes.POINTER(ctypes.c_double)),
             g.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), g.shape[0],
+            flags.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
             out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), out.size)
         if m < 0:
             raise RuntimeError(self.L.muse_last_error().decode())
-        return out.reshape(rows, self.hidden)
+        return out.reshape(rows, self.hidden)[:m]
 
     def set_vision_embeds(self, feats: np.ndarray | None, positions: list[int] | None) -> None:
         """Bind features to absolute token positions for subsequent forwards.

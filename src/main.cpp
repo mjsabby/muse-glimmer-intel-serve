@@ -335,11 +335,12 @@ int main(int argc, char **argv)
             muse::vision::Options vopt;
             vopt.hf_f32_compat = hf_f32_compat;
             vopt.dtype = fopt.dtype;
+            const int64_t merged = muse::vision::mark_video_grids(vcfg, cfg, ids, grids);
             fprintf(stderr, "vision: %zu grid(s), %lld patches, tower %lld layers x %lld, "
                             "%lld merged tokens\n",
                     grids.size(), (long long)npatch, (long long)vcfg.num_hidden_layers,
                     (long long)vcfg.hidden_size,
-                    (long long)(npatch / vcfg.merge_unit()));
+                    (long long)merged);
             const auto vt0 = std::chrono::steady_clock::now();
             vision_out = muse::vision::forward(vcfg, vw, cfg, px.data(), grids, vopt);
             fprintf(stderr, "  tower forward: %.3f s\n",

@@ -130,7 +130,7 @@ class Generation:
         finish = self._finish_reason(tid)
 
         while not finish:
-            if use_spec:
+            if use_spec and eng.cache_len + eng.spec_block <= eng.max_seq:
                 proposals = eng.draft(tid)
                 if proposals:
                     spec_rounds += 1

@@ -22,6 +22,10 @@ rather than the model file (see ARCHITECTURE.md §"The drafting loop"):
 Modes mirror py/ref_forward.py: --pure lifts HF's f32 casts, --fixed-reduce
 additionally routes the reductions and transcendentals through the oracle's
 kernels for a bitwise gate.
+
+For 1.5 the pinned transformers has the backbone but not DFlash-2. Add the
+checkpoint's grouped convolutions around its attention and MLP, and walk the
+top-K selector after the bare head. The saved logits are still the unary ones.
 """
 
 import argparse
@@ -38,7 +42,7 @@ import ref_forward as RF  # noqa: E402
 from common import parse_ids, resolve_model, write_f64  # noqa: E402
 
 import transformers  # noqa: E402
-from transformers import AutoConfig, MuseGlimmerAssistantModel  # noqa: E402
+from transformers import AutoConfig, MuseGlimmerAssistantConfig, MuseGlimmerAssistantModel  # noqa: E402
 from transformers.models.muse_glimmer_assistant import (  # noqa: E402
     modeling_muse_glimmer_assistant as MA,
 )
@@ -95,12 +99,69 @@ def apply_assistant_pure_patches():
     MA.eager_attention_forward = eager_pure
 
 
+def assistant_config(asnap):
+    with open(os.path.join(asnap, "config.json")) as f:
+        cfg = json.load(f)
+    if "DFlash2DraftModel" not in cfg.get("architectures", []):
+        return AutoConfig.from_pretrained(asnap, local_files_only=True)
+    # The old backbone expects a scalar EOS (only the target actually stops).
+    cfg.pop("eos_token_id", None)
+    return MuseGlimmerAssistantConfig.from_dict(
+        {**cfg, **cfg["dflash_config"], "model_type": "muse_glimmer_assistant"})
+
+
+def wrap_conv(sublayer, cfg):
+    """Dynamic depthwise filtering over block positions, with zero left padding."""
+    spec = cfg.dflash_config
+    taps, group = spec["conv_kernel_size"], spec["conv_group_size"]
+    width = cfg.hidden_size
+    conv = torch.nn.Module()
+    conv.base_kernel = torch.nn.Parameter(torch.empty(2, taps, width))
+    conv.kernel_projection = torch.nn.Linear(width, 2 * taps * (width // group), bias=False)
+    original = sublayer.forward
+
+    def forward(hidden_states, **kwargs):
+        delta = conv.kernel_projection(hidden_states).unflatten(-1, (2, taps, width // group))
+        kernels = conv.base_kernel + delta.repeat_interleave(group, dim=-1)
+
+        def apply(x, side):
+            rows = F.pad(x, (0, 0, taps - 1, 0)).unfold(1, taps, 1).flip(-1)
+            return (rows.transpose(-1, -2) * kernels[:, :, side]).sum(-2)
+
+        result = original(apply(hidden_states, 0), **kwargs)
+        if isinstance(result, tuple):
+            return (apply(result[0], 1), *result[1:])
+        return apply(result, 1)
+
+    sublayer.forward = forward
+    return conv
+
+
+def select_path(asnap, cfg, anchor, hidden, logits):
+    weights = RF.StreamedWeights(asnap)
+    spec = cfg.dflash_config
+    with torch.device("meta"):
+        proj = torch.nn.Linear(cfg.hidden_size, spec["selector_rank"], bias=False)
+    RF.materialize(proj, "candidate_selector.hidden_projection.", weights)
+    gate = proj(hidden)
+    scores, ids = logits.topk(spec["selector_top_k"])
+    pred = weights.get("candidate_selector.predecessor_codebook")
+    succ = weights.get("candidate_selector.successor_codebook")
+    path = [anchor]
+    for i, choices in enumerate(ids):
+        query = pred[path[-1]].double() * gate[i]
+        transitions = succ[choices].double() @ query
+        path.append(int(choices[(scores[i] + transitions).argmax()]))
+    return path[1:]
+
+
 def build_drafter(asnap, acfg, load):
     """The released drafter is 2.556 B parameters — 20.4 GiB in f64, which does
     not fit alongside the target. `--load streamed` materializes its five
     decoder layers one at a time (3.7 GiB each) and keeps only the context
     projection and the final norm resident (1.8 GiB)."""
-    if load == "full":
+    v2 = hasattr(acfg, "dflash_config")
+    if load == "full" and not v2:
         m = MuseGlimmerAssistantModel.from_pretrained(
             asnap, dtype=torch.float64, attn_implementation="eager", local_files_only=True)
         m.eval()
@@ -110,13 +171,24 @@ def build_drafter(asnap, acfg, load):
     torch.set_default_dtype(torch.float64)
     with torch.device("meta"):
         m = MuseGlimmerAssistantModel(acfg)
+        if v2:
+            for layer in m.layers:
+                layer.attention_conv = wrap_conv(layer.self_attn, acfg)
+                layer.mlp_conv = wrap_conv(layer.mlp, acfg)
     m = m.to(torch.float64)
     m.eval()
     m.rotary_emb = m.rotary_emb.__class__(acfg)
-    RF.materialize(m.encoder, "encoder.", weights)
+    if v2:
+        RF.materialize(m.encoder.fc, "fc.", weights)
+        RF.materialize(m.encoder.output_norm_enc, "hidden_norm.", weights)
+    else:
+        RF.materialize(m.encoder, "encoder.", weights)
     RF.materialize(m.norm, "norm.", weights)
     for i, layer in enumerate(m.layers):
         prefix = f"layers.{i}."
+        if load == "full":
+            RF.materialize(layer, prefix, weights)
+            continue
 
         def pre_hook(module, args, kwargs, prefix=prefix):
             RF.materialize(module, prefix, weights)
@@ -159,7 +231,7 @@ def main():
     tc = cfg.get_text_config()
     cfg._attn_implementation = "eager"
     tc._attn_implementation = "eager"
-    acfg = AutoConfig.from_pretrained(asnap, local_files_only=True)
+    acfg = assistant_config(asnap)
     acfg._attn_implementation = "eager"
 
     if a.pure:
@@ -215,7 +287,10 @@ def main():
                        past_key_values=cache)
         # BARE head, anchor row dropped
         draft_logits = model.lm_head(dout.last_hidden_state)[:, 1:]
-        tokens = draft_logits.argmax(-1)[0].tolist()
+        if hasattr(acfg, "dflash_config"):
+            tokens = select_path(asnap, acfg, anchor, dout.last_hidden_state[0, 1:], draft_logits[0])
+        else:
+            tokens = draft_logits.argmax(-1)[0].tolist()
 
     write_f64(os.path.join(a.out, "logits.bin"), draft_logits[0].to(torch.float64).numpy())
     write_f64(os.path.join(a.out, "hidden.bin"),

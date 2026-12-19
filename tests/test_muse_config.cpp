@@ -5,6 +5,7 @@
 #include "dflash.hpp"
 #include "muse_glimmer.hpp"
 #include "test_util.h"
+#include "vision.hpp"
 
 namespace
 {
@@ -251,5 +252,66 @@ void test_muse_config()
             }
             CHECK(threw);
         }
+    }
+
+    {
+        auto root = minijson::parse(R"({
+            "model_type": "qwen3", "architectures": ["DFlash2DraftModel"],
+            "is_causal": false, "vocab_size": 3, "hidden_size": 2, "intermediate_size": 4,
+            "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
+            "head_dim": 2, "sliding_window": 8,
+            "dflash_config": {"block_size": 3, "mask_token_id": 2, "target_layer_ids": [1],
+                              "conv_kernel_size": 2, "conv_group_size": 2,
+                              "selector_rank": 2, "selector_top_k": 2}
+        })");
+        const auto c = muse::dflash::parse_config(*root);
+        auto tensor = [](const double *data, std::vector<int64_t> shape) {
+            st::Tensor t{"test", st::DType::F64, shape, reinterpret_cast<const uint8_t *>(data)};
+            t.nbytes = t.numel() * sizeof(double);
+            return t;
+        };
+        // Both input channels share a dynamic lag; the output kernel must
+        // reuse the input projection, not project the sublayer output.
+        const double base[] = {1, 1, 0, 0, 2, 2, 0, 0};
+        const double weights[] = {0, 0, 1, 0, 0, 0, 0, 1};
+        const auto b = tensor(base, {2, 2, 2}), w = tensor(weights, {4, 2});
+        std::vector<double> delta(size_t(c.block_size * c.conv_width()));
+        double x[] = {1, 2, 3, 4, 5, 6}, y[] = {1, 1, 1, 1, 1, 1};
+        muse::dflash::convolve(c, {&b, &w}, x, 0, delta, prec::Dtype::F64);
+        muse::dflash::convolve(c, {&b, &w}, y, 1, delta, prec::Dtype::F64);
+        CHECK(x[0] == 1 && x[1] == 2 && x[2] == 6 && x[3] == 10 && x[4] == 20 && x[5] == 26);
+        CHECK(y[0] == 2 && y[2] == 6 && y[5] == 8);
+
+        const double codes[] = {1, 0, 0, 1, -1, 0}, hidden[] = {2, 2};
+        const auto table = tensor(codes, {3, 2});
+        const muse::dflash::Selector sel{nullptr, &table, &table};
+        const muse::dflash::Candidate<double> top[] = {{3, 1}, {2, 0}};
+        CHECK(muse::dflash::select_token(c, sel, 0, hidden, top, prec::Dtype::F64) == 0);
+        CHECK(muse::dflash::select_token(c, sel, 1, hidden, top, prec::Dtype::F64) == 1);
+
+        root->obj.erase("architectures");
+        bool threw = false;
+        try
+        {
+            muse::dflash::parse_config(*root);
+        }
+        catch (const std::exception &)
+        {
+            threw = true;
+        }
+        CHECK(threw); // a plain Qwen3 checkpoint isn't an assistant
+    }
+
+    // A single temporal group is still video. Pool 2x2 before shuffling
+    // while keeping the adjacent image unpooled and in prompt order.
+    {
+        muse::vision::Config vc;
+        vc.hidden_size = 1;
+        vc.video_compression_ratio = 4;
+        std::vector<muse::vision::Grid> grids{{1, 2, 2}, {1, 4, 4}};
+        CHECK(muse::vision::mark_video_grids(vc, c, {c.image_token_id, c.video_token_id}, grids) == 2);
+        const double patches[] = {9, 8, 7, 6, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const auto shuffled = muse::vision::pixel_shuffle(vc, grids, patches);
+        CHECK(shuffled == std::vector<double>({9, 8, 7, 6, 2.5, 4.5, 10.5, 12.5}));
     }
 }

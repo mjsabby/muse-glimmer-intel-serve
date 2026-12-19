@@ -29,6 +29,7 @@ import re
 from dataclasses import dataclass, field
 
 from .chatlib import EOM, EOT, MESSAGE, START, load_json
+from .detok import IncrementalDetok
 
 SELF = "self"
 USER = "user"
@@ -44,6 +45,7 @@ class ResponseTemplate:
     tool_close: str = "</atem:invoke>"
     param: re.Pattern = None           # <atem:parameter name="k">v</atem:parameter>
     allow_non_json: bool = True
+    strip: bool = True
 
     @staticmethod
     def load(model: str) -> "ResponseTemplate":
@@ -59,7 +61,8 @@ class ResponseTemplate:
             param=re.compile(args.get("tag_pattern",
                                       r'<atem:parameter\b[^>]*?\bname="(?P<key>[^"]+)"[^>]*?>'
                                       r'(?P<value>.*?)</atem:parameter>'), re.S),
-            allow_non_json=bool((vp.get("args") or {}).get("allow_non_json", True)))
+            allow_non_json=bool((vp.get("args") or {}).get("allow_non_json", True)),
+            strip=bool((vp.get("args") or {}).get("strip", True)))
         out.validate(fields)
         return out
 
@@ -98,23 +101,23 @@ def parse_atem_body(text: str, rt: ResponseTemplate) -> list[dict]:
         body = text[m.end():end if end >= 0 else len(text)]
         args = {}
         for p in rt.param.finditer(body):
-            args[p.group("key")] = _value(p.group("value"), rt.allow_non_json)
+            args[p.group("key")] = _value(p.group("value"), rt)
         out.append({"type": "function",
                     "function": {"name": name, "arguments": json.dumps(args)}})
     return out
 
 
-def _value(raw: str, allow_non_json: bool):
+def _value(raw: str, rt: ResponseTemplate):
     """`value_parser: json` with `allow_non_json`: try JSON, else keep the text.
 
     The template writes scalars bare (`<atem:parameter name="q">weather</…>`)
-    and containers as JSON, so both have to round-trip. Trailing whitespace is
-    the template's own newline before the close tag."""
-    s = raw.strip("\n")
+    and containers as JSON, so both have to round-trip. In 1.5 even the final
+    newline of an edit is part of the argument."""
+    s = raw.strip("\n") if rt.strip else raw
     try:
         return json.loads(s)
     except (json.JSONDecodeError, ValueError):
-        if allow_non_json:
+        if rt.allow_non_json:
             return s
         raise
 
@@ -149,7 +152,10 @@ class ChannelParser:
         self.state = self.BODY if raw else self.HEADER
         self.header: list[int] = []
         self.body: list[int] = []
-        self.printed = 0
+        self.detok = IncrementalDetok(tokenizer)
+        self.text_channels = {SELF: "reasoning", USER: "content"}
+        if '"commentary"' in (getattr(tokenizer, "chat_template", None) or ""):
+            self.text_channels["commentary"] = "content"
         self.recipient = USER
         self.specials = {tokenizer.convert_tokens_to_ids(t): t
                          for t in (START, MESSAGE, EOM, EOT)}
@@ -161,22 +167,10 @@ class ChannelParser:
     def _decode(self, ids: list[int]) -> str:
         return self.tok.decode(ids, skip_special_tokens=False)
 
-    def _body_delta(self) -> str:
-        """Emit only what is safely decodable: a piece that ends mid-UTF-8
-        would print a replacement character the next token completes."""
-        text = self._decode(self.body)
-        if text.endswith("�"):
-            return ""
-        piece = text[self.printed:]
-        self.printed = len(text)
-        return piece
-
     def _close_channel(self) -> list[Event]:
         ev: list[Event] = []
-        if self.recipient == SELF:
-            ev.append(Event("reasoning", self._body_delta()))
-        elif self.recipient == USER:
-            ev.append(Event("content", self._body_delta()))
+        if self.recipient in self.text_channels:
+            ev.append(Event(self.text_channels[self.recipient], self.detok.flush()))
         else:
             calls = parse_atem_body(self._decode(self.body), self.rt)
             if not calls:
@@ -188,7 +182,7 @@ class ChannelParser:
                                        "arguments": json.dumps(
                                            {"_raw": self._decode(self.body)})}}]
             ev.append(Event("tool_calls", calls=calls, recipient=self.recipient))
-        self.state, self.header, self.body, self.printed = self.HEADER, [], [], 0
+        self.state, self.header, self.body = self.HEADER, [], []
         self.recipient = USER
         # A channel whose text was fully emitted during push has nothing left
         # to say at close; do not send an empty delta for it.
@@ -223,18 +217,15 @@ class ChannelParser:
             # ourselves rather than merging two channels into one string.
             return self._close_channel()
 
+        if self.recipient in self.text_channels:
+            piece = self.detok.put(token_id)
+            return [Event(self.text_channels[self.recipient], piece)] if piece else []
         self.body.append(token_id)
-        if self.recipient == SELF:
-            piece = self._body_delta()
-            return [Event("reasoning", piece)] if piece else []
-        if self.recipient == USER:
-            piece = self._body_delta()
-            return [Event("content", piece)] if piece else []
         return []  # tool bodies are emitted whole at close
 
     def flush(self) -> list[Event]:
         """End of generation without a closing marker (max_tokens, a stop
         string, a cancelled request). Emit what is in hand."""
-        if self.state == self.BODY and (self.body or self.printed):
+        if self.state == self.BODY and (self.body or self.detok.cache):
             return self._close_channel()
         return []

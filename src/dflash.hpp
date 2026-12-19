@@ -24,6 +24,10 @@
 // The drafter's norms are all PLAIN RMSNorms (weight around 1), including the
 // ones whose names match the target's zero-centered sandwich norms. Mixing the
 // two up is the same trap as in the target, one level down.
+//
+// Glimmer 1.5 keeps this block and tap contract. DFlash-2 additionally wraps
+// each sublayer in dynamic convolutions and conditions the top-K choice on the
+// preceding token. The target, not the selector, still verifies every proposal.
 #pragma once
 
 #include <algorithm>
@@ -46,12 +50,18 @@ namespace muse
             int64_t sliding_window = 0, max_position_embeddings = 0;
             double rms_norm_eps = 1e-5, rope_theta = 0.0;
             int64_t block_size = 0, mask_token_id = -1;
+            int64_t vocab_size = 0, conv_kernel_size = 0, conv_group_size = 0;
+            int64_t selector_rank = 0, selector_top_k = 1;
             std::vector<int64_t> target_layer_ids;
             std::vector<std::string> layer_types;
 
             int64_t kv_groups() const { return num_attention_heads / num_key_value_heads; }
             int64_t q_dim() const { return num_attention_heads * head_dim; }
             int64_t kv_dim() const { return num_key_value_heads * head_dim; }
+            int64_t conv_width() const
+            {
+                return conv_kernel_size ? 2 * conv_kernel_size * (hidden_size / conv_group_size) : 0;
+            }
             bool layer_is_sliding(int64_t i) const
             {
                 return layer_types.at(size_t(i)) == "sliding_attention";
@@ -60,9 +70,13 @@ namespace muse
 
         inline Config parse_config(const minijson::Value &root)
         {
-            if (const auto *mt = root.opt("model_type"))
-                if (mt->as_str() != "muse_glimmer_assistant")
-                    throw std::runtime_error("not a DFlash drafter config: " + mt->as_str());
+            const auto *mt = root.opt("model_type");
+            const auto *arch = root.opt("architectures");
+            const bool v2 = arch && arch->size() && (*arch)[0].as_str() == "DFlash2DraftModel";
+            if ((v2 && (!mt || mt->as_str() != "qwen3")) ||
+                (!v2 && mt && mt->as_str() != "muse_glimmer_assistant"))
+                throw std::runtime_error("not a Muse Glimmer DFlash drafter config");
+            const auto &spec = v2 ? root.at("dflash_config") : root;
 
             auto geti = [&](const char *k, int64_t dflt, bool required = false) -> int64_t
             {
@@ -85,8 +99,23 @@ namespace muse
             c.head_dim = geti("head_dim", 0, true);
             c.sliding_window = geti("sliding_window", 0, true);
             c.max_position_embeddings = geti("max_position_embeddings", 131072);
-            c.block_size = geti("block_size", 0, true);
-            c.mask_token_id = geti("mask_token_id", -1, true);
+            c.vocab_size = geti("vocab_size", 0, v2);
+            c.block_size = spec.at("block_size").as_int();
+            c.mask_token_id = spec.at("mask_token_id").as_int();
+            if (v2)
+            {
+                c.conv_kernel_size = spec.at("conv_kernel_size").as_int();
+                c.conv_group_size = spec.at("conv_group_size").as_int();
+                c.selector_rank = spec.at("selector_rank").as_int();
+                c.selector_top_k = spec.at("selector_top_k").as_int();
+                if (c.conv_kernel_size <= 0 || c.conv_kernel_size > c.block_size ||
+                    c.conv_group_size <= 0 || c.hidden_size % c.conv_group_size)
+                    throw std::runtime_error("invalid DFlash-2 convolution geometry");
+                if (c.selector_rank <= 0 || c.selector_top_k <= 0 || c.selector_top_k > c.vocab_size)
+                    throw std::runtime_error("invalid DFlash-2 selector geometry");
+                if (root.at("is_causal").as_bool())
+                    throw std::runtime_error("DFlash-2 needs bidirectional attention");
+            }
             if (const auto *v = root.opt("rms_norm_eps"))
                 c.rms_norm_eps = v->as_double();
             if (const auto *rp = root.opt("rope_parameters"))
@@ -97,8 +126,8 @@ namespace muse
                 if (const auto *v = rp->opt("rope_theta"))
                     c.rope_theta = v->as_double();
             }
-            const auto *tl = root.opt("target_layer_ids");
-            if (!tl)
+            const auto *tl = spec.opt("target_layer_ids");
+            if (!tl || tl->size() == 0)
                 throw std::runtime_error("assistant config missing target_layer_ids");
             for (size_t i = 0; i < tl->size(); ++i)
                 c.target_layer_ids.push_back((*tl)[i].as_int());
@@ -112,15 +141,26 @@ namespace muse
             for (const auto &t : c.layer_types)
                 if (t != "sliding_attention" && t != "full_attention")
                     throw std::runtime_error("unsupported drafter layer type: " + t);
-            if (c.num_attention_heads % c.num_key_value_heads)
+            if (c.num_key_value_heads <= 0 || c.num_attention_heads % c.num_key_value_heads)
                 throw std::runtime_error("drafter heads not a multiple of kv heads");
             if (c.block_size < 2)
                 throw std::runtime_error("block_size must be at least 2 (anchor + 1 mask)");
             return c;
         }
 
+        struct Conv
+        {
+            const st::Tensor *base = nullptr, *projection = nullptr;
+        };
+
+        struct Selector
+        {
+            const st::Tensor *projection = nullptr, *predecessor = nullptr, *successor = nullptr;
+        };
+
         struct LayerWeights
         {
+            Conv attention_conv, mlp_conv;
             const st::Tensor *input_ln = nullptr, *post_attn_ln = nullptr; // PLAIN
             const st::Tensor *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr,
                              *o_proj = nullptr;
@@ -133,6 +173,7 @@ namespace muse
             const st::Tensor *enc_fc = nullptr;   // [H, len(target_layer_ids) * H]
             const st::Tensor *enc_norm = nullptr; // [H], PLAIN
             const st::Tensor *final_norm = nullptr;
+            Selector selector;
             std::vector<LayerWeights> layers;
         };
 
@@ -140,18 +181,38 @@ namespace muse
         {
             const int64_t H = c.hidden_size, D = c.head_dim, I = c.intermediate_size;
             Weights w;
-            w.enc_fc = &mf.tensor("encoder.fc.weight");
+            w.enc_fc = &mf.tensor(c.selector_rank ? "fc.weight" : "encoder.fc.weight");
             check_shape(*w.enc_fc, {H, int64_t(c.target_layer_ids.size()) * H});
-            w.enc_norm = &mf.tensor("encoder.output_norm_enc.weight");
+            w.enc_norm = &mf.tensor(c.selector_rank ? "hidden_norm.weight" : "encoder.output_norm_enc.weight");
             check_shape(*w.enc_norm, {H});
             w.final_norm = &mf.tensor("norm.weight");
             check_shape(*w.final_norm, {H});
+            if (c.selector_rank)
+            {
+                w.selector = {&mf.tensor("candidate_selector.hidden_projection.weight"),
+                              &mf.tensor("candidate_selector.predecessor_codebook"),
+                              &mf.tensor("candidate_selector.successor_codebook")};
+                check_shape(*w.selector.projection, {c.selector_rank, H});
+                check_shape(*w.selector.predecessor, {c.vocab_size, c.selector_rank});
+                check_shape(*w.selector.successor, {c.vocab_size, c.selector_rank});
+            }
             for (int64_t i = 0; i < c.num_hidden_layers; ++i)
             {
                 std::string lp = "layers." + std::to_string(i) + ".";
                 auto T = [&](const std::string &n) -> const st::Tensor *
                 { return &mf.tensor(lp + n); };
                 LayerWeights lw{};
+                if (c.conv_kernel_size)
+                {
+                    auto conv = [&](const std::string &name) {
+                        Conv cv{T(name + ".base_kernel"), T(name + ".kernel_projection.weight")};
+                        check_shape(*cv.base, {2, c.conv_kernel_size, H});
+                        check_shape(*cv.projection, {c.conv_width(), H});
+                        return cv;
+                    };
+                    lw.attention_conv = conv("attention_conv");
+                    lw.mlp_conv = conv("mlp_conv");
+                }
                 lw.input_ln = T("input_layernorm.weight");
                 lw.post_attn_ln = T("post_attention_layernorm.weight");
                 lw.q_proj = T("self_attn.q_proj.weight");
@@ -177,6 +238,72 @@ namespace muse
                 w.layers.push_back(lw);
             }
             return w;
+        }
+
+        // One projection of the normalized input supplies both sides. Traverse
+        // backwards so a shifted tap always sees the original row in-place.
+        inline void convolve(const Config &c, const Conv &cv, double *x, int side,
+                             std::vector<double> &delta, prec::Dtype dt)
+        {
+            const int64_t H = c.hidden_size, K = c.conv_kernel_size, B = c.block_size;
+            if (!K)
+                return;
+            if (side == 0)
+                gemm(*cv.projection, x, delta.data(), B, H, c.conv_width(), dt);
+            const int64_t groups = H / c.conv_group_size;
+            std::vector<double> base(size_t(K * H));
+            load_vec(*cv.base, side * K * H, K * H, base.data(), dt);
+            auto rnd = [dt](double v) { return prec::round_act(dt, v); };
+            for (int64_t t = B - 1; t >= 0; --t)
+                for (int64_t i = 0; i < H; ++i)
+                {
+                    double y = 0;
+                    for (int64_t k = 0; k < K && k <= t; ++k)
+                    {
+                        const int64_t j = ((t * 2 + side) * K + k) * groups + i / c.conv_group_size;
+                        const double coeff = rnd(base[size_t(k * H + i)] + delta[size_t(j)]);
+                        y = rnd(y + rnd(coeff * x[(t - k) * H + i]));
+                    }
+                    x[t * H + i] = y;
+                }
+        }
+
+        template <typename T> struct Candidate
+        {
+            T score;
+            int32_t id;
+            bool operator<(const Candidate &other) const
+            {
+                return score > other.score || (score == other.score && id < other.id);
+            }
+        };
+
+        // For greedy drafting only one predecessor is live per slot. Score
+        // that row of the transition lattice, not the entire K x K matrix.
+        template <typename T>
+        inline int64_t select_token(const Config &c, const Selector &s, int64_t prev,
+                                    const T *projected, const Candidate<T> *top, prec::Dtype dt)
+        {
+            const int64_t R = c.selector_rank;
+            if (!R)
+                return top[0].id;
+            std::vector<double> key(static_cast<size_t>(R)), next(static_cast<size_t>(R));
+            load_vec(*s.predecessor, prev * R, R, key.data(), dt);
+            for (int64_t j = 0; j < R; ++j)
+                key[size_t(j)] = prec::round_act(dt, key[size_t(j)] * projected[j]);
+            double best = -HUGE_VAL;
+            int64_t token = top[0].id;
+            for (int64_t k = 0; k < c.selector_top_k; ++k)
+            {
+                load_vec(*s.successor, top[k].id * R, R, next.data(), dt);
+                const double score = top[k].score + prec::round_act(dt, simd::dot8(key.data(), next.data(), R));
+                if (score > best)
+                {
+                    best = score;
+                    token = top[k].id;
+                }
+            }
+            return token;
         }
 
         // MuseGlimmerAssistantRMSNorm:
@@ -239,8 +366,8 @@ namespace muse
             for (const auto &t : ctx_taps)
                 if (int64_t(t.size()) != n * H)
                     throw std::runtime_error("context tap has the wrong length");
-            if (H != tc.hidden_size)
-                throw std::runtime_error("drafter/target hidden_size mismatch");
+            if (H != tc.hidden_size || (c.selector_rank && c.vocab_size != tc.vocab_size))
+                throw std::runtime_error("drafter/target hidden or vocabulary size mismatch");
             auto rnd = [dt](double x)
             { return prec::round_act(dt, x); };
 
@@ -291,6 +418,7 @@ namespace muse
             std::vector<double> G(size_t(B * I)), U(size_t(B * I)), lnw(static_cast<size_t>(H)),
                 nw(static_cast<size_t>(D));
             std::vector<double> scores(size_t(n + B));
+            std::vector<double> delta(size_t(B * c.conv_width()));
             const double scaling = lp ? double(float(1.0 / std::sqrt(double(D))))
                                       : 1.0 / std::sqrt(double(D));
 
@@ -302,6 +430,7 @@ namespace muse
                 load_vec(*lw.input_ln, 0, H, lnw.data(), dt);
                 drafter_rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), B, H,
                                      compat, dt);
+                convolve(c, lw.attention_conv, xn.data(), 0, delta, dt);
 
                 // k/v see [projected context ++ normed block]; q sees the block
                 // only. The context is NOT passed through input_layernorm.
@@ -374,6 +503,7 @@ namespace muse
                     }
                 }
                 gemm(*lw.o_proj, O.data(), mix.data(), B, nq * D, H, dt);
+                convolve(c, lw.attention_conv, mix.data(), 1, delta, dt);
                 for (size_t j = 0; j < size_t(B * H); ++j)
                     h[j] = rnd(h[j] + mix[j]);
 
@@ -381,12 +511,14 @@ namespace muse
                 load_vec(*lw.post_attn_ln, 0, H, lnw.data(), dt);
                 drafter_rmsnorm_rows(h.data(), lnw.data(), c.rms_norm_eps, xn.data(), B, H,
                                      compat, dt);
+                convolve(c, lw.mlp_conv, xn.data(), 0, delta, dt);
                 gemm(*lw.mlp_gate, xn.data(), G.data(), B, H, I, dt);
                 gemm(*lw.mlp_up, xn.data(), U.data(), B, H, I, dt);
                 for (int64_t j = 0; j < B * I; ++j)
                     G[size_t(j)] = lp ? rnd(rnd(silu(G[size_t(j)])) * U[size_t(j)])
                                       : silu(G[size_t(j)]) * U[size_t(j)];
                 gemm(*lw.mlp_down, G.data(), mix.data(), B, I, H, dt);
+                convolve(c, lw.mlp_conv, mix.data(), 1, delta, dt);
                 for (size_t j = 0; j < size_t(B * H); ++j)
                     h[j] = rnd(h[j] + mix[j]);
             }
@@ -405,6 +537,24 @@ namespace muse
             gemm(tw.lm_head ? *tw.lm_head : *tw.embed, &h[size_t(H)], out.logits.data(), nprop,
                  H, V, dt);
             out.tokens.resize(size_t(nprop));
+            if (c.selector_rank)
+            {
+                std::vector<double> projection(size_t(nprop * c.selector_rank));
+                gemm(*w.selector.projection, h.data() + H, projection.data(), nprop, H,
+                     c.selector_rank, dt);
+                std::vector<Candidate<double>> row(static_cast<size_t>(V));
+                int64_t prev = anchor;
+                for (int64_t i = 0; i < nprop; ++i)
+                {
+                    for (int64_t v = 0; v < V; ++v)
+                        row[size_t(v)] = {out.logits[size_t(i * V + v)], int32_t(v)};
+                    std::partial_sort(row.begin(), row.begin() + c.selector_top_k, row.end());
+                    prev = select_token(c, w.selector, prev, projection.data() + i * c.selector_rank,
+                                        row.data(), dt);
+                    out.tokens[size_t(i)] = prev;
+                }
+                return out;
+            }
             for (int64_t i = 0; i < nprop; ++i)
             {
                 const double *row = &out.logits[size_t(i * V)];

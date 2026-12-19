@@ -198,8 +198,6 @@ int main(int argc, char **argv)
 
         std::vector<int64_t> ids = parse_ids(ids_spec);
         const int64_t T = int64_t(ids.size());
-        if (max_seq <= 0)
-            max_seq = T + decode_n + 64;
         // NOTE: the chunk is NOT clamped to this prompt's length. It sizes
         // the activation scratch and it is what prewarm warms, so clamping it
         // to whatever the first request happens to be would make the startup
@@ -223,6 +221,8 @@ int main(int argc, char **argv)
                                              " out of range");
         }
 
+        if (max_seq <= 0)
+            max_seq = T + decode_n + std::max<int64_t>(64, acfg.block_size * draft_rounds);
         muse::gpu::EngineOptions opt;
         opt.gpus = gpus;
         if (!assistant.empty())
@@ -283,12 +283,13 @@ int main(int argc, char **argv)
                 f.seekg(0);
                 f.read(reinterpret_cast<char *>(px.data()), want);
             }
+            const int64_t M = muse::vision::mark_video_grids(vcfg, cfg, ids, grids);
             std::fprintf(stderr,
                          "vision: %zu grid(s), %lld patches, tower %lld layers x %lld, "
                          "%lld merged tokens\n",
                          grids.size(), (long long)npatch, (long long)vcfg.num_hidden_layers,
                          (long long)vcfg.hidden_size,
-                         (long long)(npatch / vcfg.merge_unit()));
+                         (long long)M);
             // The tower is ~1.9 GiB/card once sharded. Running it on the CPU
             // keeps that out of VRAM entirely, and the CPU path is the
             // bitwise-gated one — for a single image per request the tower is
@@ -321,7 +322,6 @@ int main(int argc, char **argv)
             for (size_t i = 0; i < ids.size(); ++i)
                 if (ids[i] == cfg.image_token_id || ids[i] == cfg.video_token_id)
                     at.push_back(int64_t(i));
-            const int64_t M = npatch / vcfg.merge_unit();
             if (int64_t(at.size()) != M)
                 throw std::runtime_error("placeholder count " + std::to_string(at.size()) +
                                          " != merged vision tokens " + std::to_string(M));

@@ -43,6 +43,7 @@ namespace muse
         struct Grid
         {
             int64_t t = 1, h = 0, w = 0;
+            bool video = false;
             int64_t tokens() const { return t * h * w; }
         };
 
@@ -51,6 +52,7 @@ namespace muse
             int64_t hidden_size = 0, intermediate_size = 0, num_hidden_layers = 0;
             int64_t num_attention_heads = 0;
             int64_t patch_size = 14, patch_temporal = 2, merge_size = 2;
+            int64_t video_compression_ratio = 1;
             int64_t pos_emb_height = 32, pos_emb_width = 32;
             int64_t max_position_embeddings = 1024;
             double layer_norm_eps = 1e-5, rope_theta = 10000.0;
@@ -65,6 +67,13 @@ namespace muse
             // MuseGlimmerVisionModel.forward: window_size = pos_emb_height * patch_size
             int64_t window_px() const { return pos_emb_height * patch_size; }
             int64_t merge_unit() const { return merge_size * merge_size; }
+            int64_t merged_rows(const Grid &g) const
+            {
+                const int64_t stride = merge_size * (g.video && video_compression_ratio == 4 ? 2 : 1);
+                if (g.t <= 0 || g.h <= 0 || g.w <= 0 || g.h % stride || g.w % stride)
+                    throw std::runtime_error("invalid grid for vision pooling and pixel shuffle");
+                return g.tokens() / (stride * stride);
+            }
             bool layer_is_window(int64_t i) const
             {
                 return layer_types.at(size_t(i)) == "window_attention";
@@ -99,6 +108,9 @@ namespace muse
             c.patch_size = geti(vc, "patch_size", 14);
             c.patch_temporal = geti(vc, "patch_temporal", 2);
             c.merge_size = geti(vc, "merge_size", 2);
+            c.video_compression_ratio = geti(vc, "video_compression_ratio", 1);
+            if (c.video_compression_ratio != 1 && c.video_compression_ratio != 4)
+                throw std::runtime_error("unsupported vision video_compression_ratio");
             c.pos_emb_height = geti(vc, "pos_emb_height", 32);
             c.pos_emb_width = geti(vc, "pos_emb_width", 32);
             c.max_position_embeddings = geti(vc, "max_position_embeddings", 1024);
@@ -458,38 +470,71 @@ namespace muse
             }
         }
 
-        // pixel_shuffle: per frame, gather 2x2 spatial blocks and concatenate
-        // their channels — [N, H] -> [N / merge_unit, H * merge_unit], with the
-        // channel-major layout `permute(0, 2, 1)` produces.
-        inline std::vector<double> pixel_shuffle(const Config &c, const std::vector<Grid> &grids,
-                                                 const double *X)
+        // CLI inputs have only (t,h,w) triples. A two-frame video has t=1,
+        // so consult the corresponding placeholder, not just the grid.
+        inline int64_t mark_video_grids(const Config &c, const muse::Config &tc,
+                                        const std::vector<int64_t> &ids, std::vector<Grid> &grids)
         {
-            const int64_t H = c.hidden_size, m = c.merge_size, mu = c.merge_unit();
-            int64_t total_out = 0;
-            for (const Grid &g : grids)
-                total_out += g.t * (g.h / m) * (g.w / m);
-            std::vector<double> out(size_t(total_out * H * mu));
-            int64_t in_off = 0, out_row = 0;
+            int64_t rows = 0;
+            std::vector<int64_t> markers;
+            for (auto id : ids)
+                if (id == tc.image_token_id || id == tc.video_token_id)
+                    markers.push_back(id);
+            for (auto &g : grids)
+            {
+                g.video = size_t(rows) < markers.size() ? markers[size_t(rows)] == tc.video_token_id
+                                                        : g.t > 1;
+                rows += c.merged_rows(g);
+            }
+            return rows;
+        }
+
+        struct ShuffleEntry
+        {
+            int64_t first, stride;
+        };
+
+        // 1.5 videos average 2x2 patches AFTER ln_post and BEFORE the normal
+        // pixel shuffle. The same index map drives both CPU and GPU towers.
+        inline std::vector<ShuffleEntry> shuffle_map(const Config &c, const std::vector<Grid> &grids)
+        {
+            std::vector<ShuffleEntry> map;
+            const int64_t m = c.merge_size;
+            int64_t in_off = 0;
             for (const Grid &g : grids)
             {
+                const int64_t p = g.video && c.video_compression_ratio == 4 ? 2 : 1;
                 for (int64_t f = 0; f < g.t; ++f)
-                    for (int64_t by = 0; by < g.h / m; ++by)
-                        for (int64_t bx = 0; bx < g.w / m; ++bx)
-                        {
-                            double *o = &out[size_t(out_row * H * mu)];
-                            for (int64_t k = 0; k < mu; ++k)
+                    for (int64_t by = 0; by < g.h / (m * p); ++by)
+                        for (int64_t bx = 0; bx < g.w / (m * p); ++bx)
+                            for (int64_t k = 0; k < c.merge_unit(); ++k)
                             {
-                                const int64_t iy = by * m + k / m, ix = bx * m + k % m;
-                                const double *src =
-                                    X + size_t(in_off + f * g.h * g.w + iy * g.w + ix) * size_t(H);
-                                // permute(0, 2, 1): channel-major, so channel d
-                                // of sub-token k lands at d * mu + k
-                                for (int64_t d = 0; d < H; ++d)
-                                    o[d * mu + k] = src[d];
+                                const int64_t iy = (by * m + k / m) * p, ix = (bx * m + k % m) * p;
+                                map.push_back({in_off + (f * g.h + iy) * g.w + ix, p == 2 ? g.w : 0});
                             }
-                            ++out_row;
-                        }
                 in_off += g.tokens();
+            }
+            return map;
+        }
+
+        inline std::vector<double> pixel_shuffle(const Config &c, const std::vector<Grid> &grids,
+                                                 const double *X, prec::Dtype dt = prec::Dtype::F64)
+        {
+            const auto map = shuffle_map(c, grids);
+            const int64_t H = c.hidden_size, mu = c.merge_unit();
+            std::vector<double> out(map.size() * size_t(H));
+            for (int64_t i = 0; i < int64_t(map.size()); ++i)
+            {
+                const auto [first, stride] = map[size_t(i)];
+                const double *x = X + first * H;
+                for (int64_t d = 0; d < H; ++d)
+                {
+                    double v = x[d];
+                    if (stride)
+                        v = prec::round_act(dt, (v + x[d + H] + x[d + stride * H] +
+                                                 x[d + (stride + 1) * H]) * 0.25);
+                    out[size_t((i / mu * H + d) * mu + i % mu)] = v;
+                }
             }
             return out;
         }
@@ -514,8 +559,7 @@ namespace muse
             int64_t N = 0;
             for (const Grid &g : grids)
             {
-                if (g.h % c.merge_size || g.w % c.merge_size)
-                    throw std::runtime_error("grid dims must be multiples of merge_size");
+                c.merged_rows(g);
                 N += g.tokens();
             }
             if (N == 0)
@@ -764,7 +808,7 @@ namespace muse
             load_vec(*w.ln_post_w, 0, H, lw.data(), dt);
             load_vec(*w.ln_post_b, 0, H, lb.data(), dt);
             layernorm_rows(x.data(), lw.data(), lb.data(), c.layer_norm_eps, x.data(), N, H, dt);
-            std::vector<double> merged = pixel_shuffle(c, grids, x.data());
+            std::vector<double> merged = pixel_shuffle(c, grids, x.data(), dt);
             const int64_t M = int64_t(merged.size()) / c.out_hidden_size;
 
             // ---- adapter: gelu(fc2(gelu(fc1(y)))), then the projection, then

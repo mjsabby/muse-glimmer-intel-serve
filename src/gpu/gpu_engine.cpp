@@ -181,6 +181,7 @@ namespace muse::gpu
                 std::unordered_map<int, dnnl::memory> args;
             };
             std::map<std::array<int64_t, 5>, Prim> prims;
+            std::map<std::array<int64_t, 18>, Prim> bprims;
 #endif
             // scratch, all dim-major [dim, block]
             float *h = nullptr, *xf = nullptr, *qf = nullptr, *kf = nullptr, *vf = nullptr;
@@ -206,9 +207,7 @@ namespace muse::gpu
             float *foacc = nullptr; // O accumulator [heads, FBQ, D] f32
             float *fm = nullptr;    // running row max  [heads, FBQ]
             float *fl = nullptr;    // running row sumexp [heads, FBQ]
-            // DFlash: target hidden states at the drafter's target_layer_ids,
-            // one [H, block] buffer per tap. h is replicated across shards, so
-            // every shard captures its own and no exchange is needed.
+            // Each shard saves only the columns its DFlash encoder consumes.
             std::vector<uint16_t *> taps;
         };
 
@@ -221,19 +220,21 @@ namespace muse::gpu
         // [H, n] that must be all-reduced). Norms are replicated because they
         // are 13 KB and a broadcast is not free.
         //
-        // k_proj/v_proj and the KV cache are replicated rather than sharded by
-        // KV head. Muse Glimmer has only 2 KV heads and the tiny gate model has
-        // 1, so sharding them would either fail or need a second code path; the
-        // duplicated weight is 3.4 MB per layer per shard and the duplicated
-        // work is ~0.7% of the layer.
+        // Split K/V with the GQA groups when they divide evenly. The tiny
+        // single-KV-head model still replicates K/V across its two shards.
         struct GpuLayer
         {
             std::vector<uint16_t *> input_ln, post_attn_ln, pre_ff_ln, post_ff_ln; // replicated
             std::vector<uint16_t *> kc, vc;                                        // KV cache
-            std::vector<QW> k_, v_;                        // replicated, tier-agnostic
+            std::vector<QW> k_, v_;
             std::vector<QW> q, gate, mlp_gate, mlp_up;     // row-sharded
             std::vector<QW> o, mlp_down;                   // col-sharded
             int64_t cap = 0;
+        };
+
+        struct DConv
+        {
+            const uint16_t *base = nullptr, *projection = nullptr;
         };
 
         // One drafter layer, sharded like the target's: outputs row-split,
@@ -241,6 +242,8 @@ namespace muse::gpu
         // projections replicated.
         struct DLayer
         {
+            std::vector<DConv> attention_conv, mlp_conv;
+            std::vector<float *> cached_k, cached_v;
             std::vector<uint16_t *> input_ln, post_attn_ln, q_norm, k_norm; // replicated
             std::vector<QW> k, v;                                           // replicated
             std::vector<QW> q, mlp_gate, mlp_up;                            // row-sharded
@@ -511,9 +514,7 @@ namespace muse::gpu
                         auto sg = it.get_sub_group();
                         const int lane = int(sg.get_local_id()[0]);
 
-                        // `hh` is local to this shard; the GQA group index must
-                        // come from the global head number because the KV cache
-                        // holds all heads.
+                        // head0 is zero for a shard-local KV cache.
                         const int64_t qpos = pos0 + t, g = (head0 + hh) / groups;
                         const int64_t lo = window > 0 ? sycl::max<int64_t>(0, qpos - window + 1) : 0;
 
@@ -1339,16 +1340,19 @@ namespace muse::gpu
             });
         }
 
-        // pixel shuffle: out[row][d*mu + k] = X[tok[row*mu + k]][d]
-        void k_pixel_shuffle(sycl::queue &q, const float *X, float *out, const int32_t *tok,
-                             int64_t M, int64_t H, int64_t mu)
+        void k_pixel_shuffle(sycl::queue &q, const float *X, float *out,
+                             const vision::ShuffleEntry *tok, int64_t M, int64_t H, int64_t mu)
         {
             q.parallel_for(sycl::range<3>(size_t(M), size_t(H), size_t(mu)),
                            [=](sycl::id<3> id) {
                                const int64_t r = int64_t(id[0]), d = int64_t(id[1]),
                                              k = int64_t(id[2]);
-                               out[r * H * mu + d * mu + k] =
-                                   X[int64_t(tok[r * mu + k]) * H + d];
+                               const auto [first, stride] = tok[r * mu + k];
+                               const float *x = X + first * H + d;
+                               float v = x[0];
+                               if (stride)
+                                   v = (v + x[H] + x[stride * H] + x[(stride + 1) * H]) * 0.25f;
+                               out[r * H * mu + d * mu + k] = v;
                            });
         }
 
@@ -1392,7 +1396,9 @@ namespace muse::gpu
         // |q_pos - kv_pos| <= sliding_window, and the softmax is the ordinary
         // materialized max/exp/sum rather than an online update -- which is
         // what the reference does, so it is what the twin does.
-        // One sub-group per (block row, head); the block is 16 rows.
+        // Split each (block row, head) across four sub-groups. Keep the
+        // original softmax reduction order but round each probability once,
+        // not once per value dimension.
         void k_dattn(sycl::queue &q, const float *Q, const float *K, const float *V, float *O,
                      float *sc, int64_t B, int64_t S, int64_t nqs, int64_t nkv, int64_t D,
                      int64_t pos0, int64_t window, float scaling, int64_t head0,
@@ -1401,14 +1407,15 @@ namespace muse::gpu
             const int64_t NKV = nkv;
             const int64_t nq = nqs;
             const int64_t rows = B * nq;
+            constexpr int WG = 4 * SG;
             q.submit([&](sycl::handler &h) {
                 h.parallel_for(
-                    sycl::nd_range<1>(size_t(rows) * SG, SG),
+                    sycl::nd_range<1>(size_t(rows) * WG, WG),
                     [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
                         const int64_t gid = int64_t(it.get_group(0));
                         const int64_t i = gid % B, hh = gid / B;
                         auto sg = it.get_sub_group();
-                        const int lane = int(sg.get_local_id()[0]);
+                        const int lid = int(it.get_local_id(0));
                         const int64_t g = (head0 + hh) / groups, qpos = pos0 + i;
                         // The context is truncated to the drafter's window, so
                         // a key ROW is no longer its absolute position: row j
@@ -1422,34 +1429,39 @@ namespace muse::gpu
                         const float *qv = Q + (i * nq + hh) * D;
                         float *row = sc + gid * S;
 
-                        float mx = -INFINITY;
-                        for (int64_t j = lo + lane; j <= hi; j += SG)
+                        for (int64_t j = lo + lid; j <= hi; j += WG)
                         {
                             const float *kv = K + (j * NKV + g) * D;
                             float acc = 0.f;
                             for (int64_t d = 0; d < D; ++d)
                                 acc += qv[d] * kv[d];
-                            const float v = rb(rb(acc) * scaling);
-                            row[j] = v;
-                            mx = sycl::max(mx, v);
+                            row[j] = rb(rb(acc) * scaling);
                         }
-                        mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
-                        float sum = 0.f;
-                        for (int64_t j = lo + lane; j <= hi; j += SG)
+                        sycl::group_barrier(it.get_group());
+                        if (sg.get_group_id()[0] == 0)
                         {
-                            const float e = sycl::exp(row[j] - mx);
-                            row[j] = e;
-                            sum += e;
+                            float mx = -INFINITY;
+                            for (int64_t j = lo + lid; j <= hi; j += SG)
+                                mx = sycl::max(mx, row[j]);
+                            mx = sycl::reduce_over_group(sg, mx, sycl::maximum<float>());
+                            float sum = 0.f;
+                            for (int64_t j = lo + lid; j <= hi; j += SG)
+                            {
+                                const float e = sycl::exp(row[j] - mx);
+                                row[j] = e;
+                                sum += e;
+                            }
+                            sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
+                            for (int64_t j = lo + lid; j <= hi; j += SG)
+                                row[j] = rb(row[j] / sum);
                         }
-                        sum = sycl::reduce_over_group(sg, sum, sycl::plus<float>());
-
-                        sycl::group_barrier(sg); // `row` is written strided, read by all
+                        sycl::group_barrier(it.get_group());
                         float *o = O + (i * nq + hh) * D;
-                        for (int64_t d = lane; d < D; d += SG)
+                        for (int64_t d = lid; d < D; d += WG)
                         {
                             float a = 0.f;
                             for (int64_t j = lo; j <= hi; ++j)
-                                a += rb(row[j] / sum) * V[(j * NKV + g) * D + d];
+                                a += row[j] * V[(j * NKV + g) * D + d];
                             o[d] = rb(a);
                         }
                     });
@@ -1463,13 +1475,98 @@ namespace muse::gpu
                            [=](sycl::id<1> i) { h[i] = rb(h[i] + mix[i]); });
         }
 
-        // rows of `dst` gathered from the target's taps: dst[t][k*H+i] = tap_k[t][i]
-        void k_tapcat(sycl::queue &q, const float *tap, float *dst, int64_t n, int64_t H,
-                      int64_t k, int64_t taps)
+        // DFlash-2: both sides use coefficients projected from the normalized
+        // input. The output convolution runs on the reduced (full-width) mix.
+        void k_dconv(sycl::queue &q, const float *x, const uint16_t *base, const float *delta,
+                     uint16_t *input, float *residual, int64_t B, int64_t H, int64_t K, int64_t G)
         {
-            q.parallel_for(sycl::range<2>(size_t(n), size_t(H)), [=](sycl::id<2> id) {
-                const int64_t t = int64_t(id[0]), i = int64_t(id[1]);
-                dst[t * taps * H + k * H + i] = tap[i * n + t];
+            const int64_t side = residual ? 1 : 0, groups = H / G;
+            q.parallel_for(sycl::range<2>(size_t(B), size_t(H)), [=](sycl::id<2> id) {
+                const int64_t t = id[0], i = id[1];
+                float y = 0;
+                for (int64_t k = 0; k < K && k <= t; ++k)
+                {
+                    const int64_t j = ((t * 2 + side) * K + k) * groups + i / G;
+                    const float coeff = rb(bf2f(base[(side * K + k) * H + i]) + rb(delta[j]));
+                    y = rb(y + rb(coeff * rb(x[(t - k) * H + i])));
+                }
+                if (residual)
+                    residual[t * H + i] = rb(residual[t * H + i] + y);
+                else
+                    input[t * H + i] = f2bf(y);
+            });
+        }
+
+        // A global top-K must be in the union of the tile top-Ks. Reduce
+        // before the PCIe copy, including the K=1 legacy drafter. Ties always
+        // prefer the lowest vocabulary id, even across shard boundaries.
+        constexpr int DRAFT_TILE = SG * 16;
+        using DraftCandidate = dflash::Candidate<float>;
+
+        void k_draft_topk(sycl::queue &q, const float *logits, DraftCandidate *out,
+                          int64_t rows, int64_t width, int64_t offset, int64_t K)
+        {
+            const int64_t tiles = (width + DRAFT_TILE - 1) / DRAFT_TILE;
+            q.submit([&](sycl::handler &h) {
+                h.parallel_for(
+                    sycl::nd_range<1>(size_t(rows * tiles) * SG, SG),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                        auto sg = it.get_sub_group();
+                        const int lane = int(it.get_local_id(0));
+                        const int64_t group = it.get_group(0), r = group / tiles;
+                        const int64_t base = (group % tiles) * DRAFT_TILE;
+                        float scores[DRAFT_TILE / SG];
+#pragma unroll
+                        for (int i = 0; i < DRAFT_TILE / SG; ++i)
+                        {
+                            const int64_t v = base + lane + i * SG;
+                            scores[i] = v < width ? logits[r * width + v] : -INFINITY;
+                        }
+                        for (int64_t k = 0; k < K; ++k)
+                        {
+                            float best = -INFINITY;
+                            int idx = DRAFT_TILE;
+#pragma unroll
+                            for (int i = 0; i < DRAFT_TILE / SG; ++i)
+                                if (scores[i] > best)
+                                {
+                                    best = scores[i];
+                                    idx = lane + i * SG;
+                                }
+                            const float peak = sycl::reduce_over_group(sg, best, sycl::maximum<float>());
+                            const int winner = sycl::reduce_over_group(
+                                sg, best == peak ? idx : DRAFT_TILE, sycl::minimum<int>());
+                            if (!lane)
+                                out[group * K + k] = {peak, winner == DRAFT_TILE ? 0 :
+                                                             int32_t(offset + base + winner)};
+#pragma unroll
+                            for (int i = 0; i < DRAFT_TILE / SG; ++i)
+                                if (lane + i * SG == winner)
+                                    scores[i] = -INFINITY;
+                        }
+                    });
+            });
+        }
+
+        // Context rows are independent of the noise block. Restore the reused
+        // prefix and save only new target rows; the anchor and masks never
+        // enter the ring. A window touches each ring slot at most once.
+        void k_draft_cache(sycl::queue &q, float *K, float *V, float *kc, float *vc,
+                           int64_t base, int64_t rows, int64_t kept, int64_t cap, int64_t dim)
+        {
+            q.parallel_for(sycl::range<2>(size_t(rows), size_t(dim)), [=](sycl::id<2> id) {
+                const int64_t t = id[0], i = id[1];
+                const int64_t src = t * dim + i, slot = (base + t) % cap * dim + i;
+                if (t < kept)
+                {
+                    K[src] = kc[slot];
+                    V[src] = vc[slot];
+                }
+                else
+                {
+                    kc[slot] = K[src];
+                    vc[slot] = V[src];
+                }
             });
         }
 
@@ -1892,6 +1989,58 @@ namespace muse::gpu
             });
         }
 
+        // Prefill stores neighboring tokens contiguously. Load eight together,
+        // then transpose just the partial sums in local memory to retain the
+        // original 32-lane f64 reduction for each token.
+        void k_sandwich_norm(sycl::queue &q, const float *x, const uint16_t *w, uint16_t *out,
+                             int64_t n, int64_t H, int64_t ld, double eps, float *residual = nullptr)
+        {
+            if (n <= 64 || H < 1024)
+            {
+                k_rmsnorm_auto(q, x, w, out, n, 1, H, ld, eps, NK::Centered);
+                if (residual)
+                    k_residual(q, residual, out, H, n, ld);
+                return;
+            }
+            constexpr int T = 8, WG = T * SG;
+            q.submit([&](sycl::handler &h) {
+                sycl::local_accessor<double, 1> part(sycl::range<1>(T * (SG + 1)), h);
+                sycl::local_accessor<double, 1> scale(sycl::range<1>(T), h);
+                h.parallel_for(
+                    sycl::nd_range<1>(size_t((n + T - 1) / T) * WG, WG),
+                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                        auto sg = it.get_sub_group();
+                        const int lid = it.get_local_id(0), col = lid % T, lane = lid / T;
+                        const int64_t t = it.get_group(0) * T + col;
+                        double ss = 0;
+                        if (t < n)
+                            for (int64_t i = lane; i < H; i += SG)
+                            {
+                                const double v = x[i * ld + t];
+                                ss += v * v;
+                            }
+                        part[col * (SG + 1) + lane] = ss;
+                        sycl::group_barrier(it.get_group());
+                        const int r = sg.get_group_id()[0], l = sg.get_local_id()[0];
+                        ss = sycl::reduce_over_group(sg, part[r * (SG + 1) + l], sycl::plus<double>());
+                        if (!l)
+                            scale[r] = 1.0 / sycl::sqrt(ss / double(H) + eps);
+                        sycl::group_barrier(it.get_group());
+                        const double rs = scale[col];
+                        if (t < n)
+                            for (int64_t i = lane; i < H; i += SG)
+                            {
+                                const int64_t idx = i * ld + t;
+                                const float v = float(double(x[idx]) * rs * (1.0 + double(bf2f(w[i]))));
+                                if (residual)
+                                    residual[idx] = rb(residual[idx] + rb(v));
+                                else
+                                    out[idx] = f2bf(v);
+                            }
+                    });
+            });
+        }
+
         void k_swiglu(sycl::queue &q, const float *g1, const float *u1, uint16_t *out,
                       int64_t dim, int64_t n, int64_t ld)
         {
@@ -1903,7 +2052,8 @@ namespace muse::gpu
             });
         }
 
-        void k_softcap(sycl::queue &q, float *z, int64_t n, float mult, float cap)
+        void k_softcap(sycl::queue &q, float *z, int64_t n, float mult, float cap,
+                       float *transposed = nullptr, int64_t rows = 1)
         {
             q.parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) {
                 float v = rb(z[i]);
@@ -1914,7 +2064,10 @@ namespace muse::gpu
                     v = rb(sycl::tanh(v));
                     v = rb(v * cap);
                 }
-                z[i] = v;
+                if (transposed)
+                    transposed[(i[0] % rows) * (n / rows) + i[0] / rows] = v;
+                else
+                    z[i] = v;
             });
         }
 
@@ -1963,8 +2116,7 @@ namespace muse::gpu
             });
         }
 
-        // Gather this shard's column slice of `W` tap rows out of the ring,
-        // into a contiguous [W, Hs] buffer.
+        // Gather this shard's W tap rows into a contiguous [W, Hs] buffer.
         //
         // The gather is what keeps the context projection a single clean GEMM.
         // Reading the ring directly would mean splitting every round's range at
@@ -1972,11 +2124,11 @@ namespace muse::gpu
         // oneDNN JITs per shape, so that trades the memory back for JIT churn.
         // Copying 27 MB once per tap is cheaper than either.
         void k_gather_ring(sycl::queue &q, const uint16_t *src, uint16_t *dst, int64_t W,
-                           int64_t Hs, int64_t H, int64_t col0, int64_t cap, int64_t base)
+                           int64_t Hs, int64_t cap, int64_t base)
         {
             q.parallel_for(sycl::range<2>(size_t(W), size_t(Hs)), [=](sycl::id<2> id) {
                 const int64_t t = int64_t(id[0]), i = int64_t(id[1]);
-                dst[t * Hs + i] = src[((base + t) % cap) * H + col0 + i];
+                dst[t * Hs + i] = src[((base + t) % cap) * Hs + i];
             });
         }
 
@@ -2005,9 +2157,10 @@ namespace muse::gpu
         // after an all-reduce are replicated, so if two shards disagreed by one
         // ulp here their residual streams would diverge and stay diverged.
         void k_sum_shards(sycl::queue &q, const float *src, float *dst, int64_t nsh,
-                          int64_t slot, int64_t dim, int64_t n, int64_t ld)
+                          int64_t slot, int64_t dim, int64_t n, int64_t ld,
+                          const std::vector<sycl::event> &copies)
         {
-            q.parallel_for(sycl::range<2>(size_t(dim), size_t(n)), [=](sycl::id<2> id) {
+            q.parallel_for(sycl::range<2>(size_t(dim), size_t(n)), copies, [=](sycl::id<2> id) {
                 const int64_t i = int64_t(id[0]), t = int64_t(id[1]);
                 float acc = src[i * n + t];
                 for (int64_t k = 1; k < nsh; ++k)
@@ -2151,6 +2304,7 @@ namespace muse::gpu
                 flash_prefill_ = opt.flash_prefill;
                 flash_decode_ = opt.flash_decode;
                 nq_ = c.num_attention_heads / nshard_;
+                kv_split_ = c.num_key_value_heads % ns == 0 ? ns : 1;
                 q8_ = opt.q8;
                 q8_asst_ = opt.q8_assistant;
                 if (const char *e = getenv("MUSE_GPU_Q8_BLOCKDOT"); e && *e && *e != '0')
@@ -2322,6 +2476,8 @@ namespace muse::gpu
             void verify(const std::vector<int64_t> &ids, float *logits_all) override
             {
                 const int64_t n = int64_t(ids.size());
+                if (n < 1 || n > max_seq_ - len_)
+                    die("verification block outside --max-seq");
                 if (n > spec_block_)
                     die("verify over " + std::to_string(n) + " rows, scratch holds " +
                         std::to_string(spec_block_));
@@ -2333,13 +2489,14 @@ namespace muse::gpu
             }
 
             int64_t cache_len() const override { return len_; }
-            void reset_cache() override { len_ = 0; }
+            void reset_cache() override { len_ = draft_end_ = 0; }
             void set_cache_len(int64_t n) override
             {
                 if (n < 0 || n > max_seq_)
                     die("set_cache_len(" + std::to_string(n) + ") outside [0, " +
                         std::to_string(max_seq_) + "]");
                 len_ = n;
+                draft_end_ = std::min(draft_end_, n);
             }
             int64_t sliding_window() const override { return cfg_->sliding_window; }
             int64_t spec_block() const override { return dlayers_.empty() ? 0 : dcfg_.block_size; }
@@ -2364,7 +2521,7 @@ namespace muse::gpu
             void prewarm() override
             {
                 const Config &c = *cfg_;
-                const int64_t V = c.vocab_size, KD = c.kv_dim();
+                const int64_t V = c.vocab_size, KD = c.kv_dim() / kv_split_;
                 const int64_t saved_len = len_;
 
                 // The forwards below attend over KV rows nothing has written.
@@ -2389,9 +2546,13 @@ namespace muse::gpu
                 // rounds its GEMMs up to these, so this list is exhaustive
                 // rather than representative.
                 std::vector<int64_t> widths;
-                for (int64_t b = 64; b < block_; b <<= 1)
-                    widths.push_back(b);
-                widths.push_back(block_);
+                const int64_t widest = std::min(block_, max_seq_);
+                for (int64_t b = 2; b <= widest;)
+                {
+                    const int64_t w = std::min(widest, prefill_bucket(b, block_));
+                    widths.push_back(w);
+                    b = w + 1;
+                }
 
                 for (int64_t w : widths)
                 {
@@ -2408,9 +2569,9 @@ namespace muse::gpu
                 // from every one warmed above. This is the first chunk of
                 // every request.
                 {
-                    std::vector<int64_t> ids(size_t(block_), 0);
+                    std::vector<int64_t> ids(size_t(widest), 0);
                     len_ = 0;
-                    forward_block(ids.data(), 0, block_, sink.data());
+                    forward_block(ids.data(), 0, widest, sink.data());
                 }
 
                 // Decode: n == 1 collapses the leading dimension to 1 and
@@ -2426,11 +2587,14 @@ namespace muse::gpu
                 {
                     // The drafter buckets its own context width; warm each
                     // bucket, plus the verification pass over a full block.
-                    const int64_t cap = tap_cap_;
-                    for (int64_t w = 64; w <= cap; w <<= 1)
-                        draft(std::min(w, cap), 0, std::min(w, cap));
-                    if (cap > 0 && (cap & (cap - 1)) != 0)
-                        draft(cap, 0, cap); // non-power-of-two ring capacity
+                    const int64_t cap = std::min(draft_cap_, max_seq_ - spec_block_);
+                    for (int64_t w = 1;; w = std::min(cap, std::max<int64_t>(64, w * 2)))
+                    {
+                        draft_end_ = 0;
+                        draft(w, 0, w);
+                        if (w == cap)
+                            break;
+                    }
                     std::vector<int64_t> blk(size_t(spec_block_), 0);
                     len_ = std::max<int64_t>(0, max_seq_ - spec_block_);
                     forward_block(blk.data(), len_, spec_block_, nullptr, sink.data());
@@ -2768,7 +2932,7 @@ namespace muse::gpu
                 const Config &c = *cfg_;
                 auto v = muse::bf16::bind(w);
                 const int64_t H = c.hidden_size, I = c.intermediate_size, V = c.vocab_size;
-                const int64_t QD = c.q_dim(), KD = c.kv_dim();
+                const int64_t QD = c.q_dim(), KD = c.kv_dim() / kv_split_;
                 const int64_t L = c.num_hidden_layers, ns = nshard_;
                 const int64_t QDs = QD / ns, Is = I / ns, Vs = V / ns;
 
@@ -2817,8 +2981,9 @@ namespace muse::gpu
                         g.post_attn_ln[k] = up(d, t.post_attn_ln, size_t(H));
                         g.pre_ff_ln[k] = up(d, t.pre_ff_ln, size_t(H));
                         g.post_ff_ln[k] = up(d, t.post_ff_ln, size_t(H));
-                        g.k_[k] = up_w(d, t.k, KD, H);
-                        g.v_[k] = up_w(d, t.v, KD, H);
+                        const int64_t kv_offset = (sh % kv_split_) * KD * H;
+                        g.k_[k] = up_w(d, t.k + kv_offset, KD, H);
+                        g.v_[k] = up_w(d, t.v + kv_offset, KD, H);
                         // row shards: contiguous slices of a row-major [out, in]
                         g.q[k] = up_w(d, t.q + sh * QDs * H, QDs, H);
                         g.gate[k] = up_w(d, t.gate + sh * QDs * H, QDs, H);
@@ -2847,9 +3012,8 @@ namespace muse::gpu
             {
                 const Config &c = *cfg_;
                 const int64_t H = c.hidden_size, I = c.intermediate_size;
-                const int64_t QD = c.q_dim(), KD = c.kv_dim(), V = c.vocab_size;
+                const int64_t QD = c.q_dim(), KD = c.kv_dim() / kv_split_, V = c.vocab_size;
                 const int64_t B = block_, ns = nshard_;
-                bprims_.resize(size_t(ns));
                 const int64_t QDs = QD / ns, Is = I / ns, Vs = V / ns;
 
                 // The twin builds cos/sin through the stock f32 chain; reuse
@@ -2865,8 +3029,7 @@ namespace muse::gpu
                 for (int i = 0; i < nshard_; ++i)
                 {
                     Dev &d = shards_[size_t(i)];
-                    // replicated full-width: the residual stream and the KV
-                    // projections (k/v are not sharded, see GpuLayer)
+                    // Replicated residual stream and shard-local KV projections.
                     d.h = dalloc<float>(i, size_t(B * H));
                     d.xf = dalloc<float>(i, size_t(B * H));
                     d.xb = dalloc<uint16_t>(i, size_t(B * H));
@@ -2887,21 +3050,11 @@ namespace muse::gpu
                     // widest GEMV input: H for q/k/v/gate/mlp/head, QDs for
                     // o_proj, Is for mlp_down
                     d.pack = dalloc<uint16_t>(i, size_t(std::max({H, QDs, Is, KD})));
-                    if (q8_ || q8_asst_)
+                    if (q8_)
                     {
-                        // Widest sharded weight that will actually be expanded,
-                        // which depends on WHICH tier is quantized. The vocab
-                        // head is far the largest (Vs*H = 1.34 GB of scratch),
-                        // and a Q8 drafter never expands it -- it heads through
-                        // the TARGET's lm_head, which is bf16 unless the target
-                        // is quantized too. Sizing for it unconditionally cost
-                        // 1.2 GB per card for nothing.
-                        int64_t cap = 0;
-                        if (q8_)
-                            cap = std::max({Is * H, H * Is, QDs * H, H * QDs, Vs * H});
-                        if (q8_asst_)
-                            cap = std::max(cap, std::max({Is * H, H * Is, QDs * H, H * QDs}));
-                        deq_cap_ = cap;
+                        // Only verification heads multiple target rows. The
+                        // last-row head uses a GEMV that never expands weights.
+                        deq_cap_ = std::max({Is, QDs, KD, H, spec_block_ > 1 ? Vs : 0}) * H;
                         d.deq = dalloc<uint16_t>(i, size_t(deq_cap_));
                     }
                     if (q8_asst_)
@@ -2911,15 +3064,16 @@ namespace muse::gpu
                         d.aq = dalloc<int8_t>(i, size_t(16 * wid));
                         d.ad = dalloc<float>(i, size_t((wid / 32 + 1) * 16));
                     }
-                    d.xfer = dalloc<float>(i, size_t(B * H));
+                    d.xfer = dalloc<float>(i, size_t(std::max(B * H, Vs * spec_block_)));
                     d.pm = dalloc<float>(i, size_t(nq_ * fd_splits_));
                     d.pl = dalloc<float>(i, size_t(nq_ * fd_splits_));
                     d.pa = dalloc<float>(i, size_t(nq_ * fd_splits_ * c.head_dim));
                     d.taps.assign(tap_layers_.size(), nullptr);
-                    for (size_t k = 0; k < tap_layers_.size(); ++k)
-                        // the drafter reads the taps for the WHOLE context, so
-                        // they are sized to max_seq and filled as blocks go by
-                        d.taps[k] = dalloc<uint16_t>(i, size_t(tap_cap_ * H));
+                    for (auto &tap : d.taps)
+                    {
+                        tap = dalloc<uint16_t>(i, size_t(tap_cap_ * (H / ns)));
+                        d.q.memset(tap, 0, size_t(tap_cap_ * (H / ns)) * 2);
+                    }
                     d.peer = dalloc<float>(i, size_t(ns * B * H));
                     if (flash_prefill_)
                     {
@@ -2954,6 +3108,14 @@ namespace muse::gpu
                 }
             }
 
+            // At a full bucket the GEMM can write straight into the exchange
+            // slot. A ragged tail still needs a separate pack.
+            float *partial(int64_t sh, int64_t n, int64_t ld)
+            {
+                auto &d = shards_[size_t(sh)];
+                return nshard_ > 1 && n == ld ? d.peer + sh * block_ * cfg_->hidden_size : d.xf;
+            }
+
             // Sum the shards' partial residual streams and leave the total on
             // every shard. Called after o_proj and after mlp_down, the two
             // column-sharded GEMMs — 2 per layer, 104 per token at 52 layers.
@@ -2986,14 +3148,15 @@ namespace muse::gpu
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
-                    pk[size_t(sh)] = k_pack2d(d.q, d.xf, d.peer + sh * slot, H, n, ld);
+                    pk[size_t(sh)] = n == ld ? d.q.ext_oneapi_submit_barrier()
+                                             : k_pack2d(d.q, d.xf, d.peer + sh * slot, H, n, ld);
                 }
                 if (prof_on_ || !p2p_)
                     for (int64_t sh = 0; sh < ns; ++sh)
                         shards_[size_t(sh)].q.wait();
                 const auto tp = std::chrono::steady_clock::now();
 
-                // Transport: direct card-to-card, serialized (see below), with
+                // Transport: direct card-to-card, concurrent by default, with
                 // pinned-host staging available via MUSE_GPU_XFER=host. Both
                 // land at ~27 GB/s, which is the PCIe link, so the choice is
                 // about robustness rather than speed.
@@ -3034,10 +3197,8 @@ namespace muse::gpu
                                     });
                                 if (xfer_serial_)
                                     e.wait();
+                                ev.push_back(e);
                             }
-                    // The sum that follows is queued behind the copy on each
-                    // destination's in-order queue, so there is nothing left to
-                    // wait for on the host.
                     if (prof_on_)
                         for (int64_t sh = 0; sh < ns; ++sh)
                             shards_[size_t(sh)].q.wait();
@@ -3064,7 +3225,9 @@ namespace muse::gpu
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
-                    k_sum_shards(d.q, d.peer, d.xf, ns, slot, H, n, ld);
+                    // Also wait for outgoing reads before the next GEMM can
+                    // overwrite this shard's slot, without a host round trip.
+                    k_sum_shards(d.q, d.peer, d.xf, ns, slot, H, n, ld, ev);
                 }
                 if (prof_on_)
                 {
@@ -3086,9 +3249,9 @@ namespace muse::gpu
             // weight is the natural-layout operand rather than the transposed
             // one.
 #if ORACLE_GPU_DNNL
-            std::map<std::array<int64_t, 5>, Dev::Prim>::iterator
-            make_prim(Dev &d, const std::array<int64_t, 5> &key, const dnnl::memory::desc &a_md,
-                      const dnnl::memory::desc &b_md, const dnnl::memory::desc &c_md)
+            Dev::Prim make_prim(Dev &d, const dnnl::memory::desc &a_md,
+                                const dnnl::memory::desc &b_md, const dnnl::memory::desc &c_md,
+                                bool accumulate = false)
             {
                 // Without this oneDNN is free to use atomic split-K reductions,
                 // whose summation order varies between runs. The target's
@@ -3099,21 +3262,26 @@ namespace muse::gpu
                 // rather than relied upon per shape.
                 dnnl::primitive_attr attr;
                 attr.set_deterministic(true);
+                if (accumulate)
+                {
+                    dnnl::post_ops po;
+                    po.append_sum(1.0f);
+                    attr.set_post_ops(po);
+                }
                 dnnl::matmul::primitive_desc pd(d.eng, a_md, b_md, c_md, attr);
                 Dev::Prim p{dnnl::matmul(pd), dnnl::memory(a_md, d.eng, nullptr),
                             dnnl::memory(b_md, d.eng, nullptr),
                             dnnl::memory(c_md, d.eng, nullptr), {}};
                 p.args = {{DNNL_ARG_SRC, p.a}, {DNNL_ARG_WEIGHTS, p.b}, {DNNL_ARG_DST, p.c}};
-                return d.prims.emplace(key, std::move(p)).first;
+                return p;
             }
 
             // dnnl::memory is a handle with shared semantics, so the copies
             // sitting in `args` see the swapped pointers.
-            void execute_prim(Dev &d, Dev::Prim &p, const uint16_t *W, const uint16_t *X,
-                              float *Y)
+            void execute_prim(Dev &d, Dev::Prim &p, const void *W, const void *X, void *Y)
             {
-                p.a.set_data_handle(const_cast<uint16_t *>(W));
-                p.b.set_data_handle(const_cast<uint16_t *>(X));
+                p.a.set_data_handle(const_cast<void *>(W));
+                p.b.set_data_handle(const_cast<void *>(X));
                 p.c.set_data_handle(Y);
                 p.prim.execute(d.strm, p.args);
             }
@@ -3136,11 +3304,14 @@ namespace muse::gpu
                 {
                     if (n == 1)
                     {
-                        k_compact(d.q, X, d.pack, in, ldx);
+                        if (ldx != 1)
+                        {
+                            k_compact(d.q, X, d.pack, in, ldx);
+                            X = d.pack;
+                        }
                         auto ev = q8_blockdot_
-                                      ? k_gemv_q8<true>(d.q, w.qs, w.d, d.pack, Y, in, out, ldy)
-                                      : k_gemv_q8<false>(d.q, w.qs, w.d, d.pack, Y, in, out,
-                                                         ldy);
+                                      ? k_gemv_q8<true>(d.q, w.qs, w.d, X, Y, in, out, ldy)
+                                      : k_gemv_q8<false>(d.q, w.qs, w.d, X, Y, in, out, ldy);
                         if (ktime_)
                         {
                             // KEEP the event, do not wait on it. Waiting here
@@ -3182,65 +3353,37 @@ namespace muse::gpu
                            int64_t in, int64_t out, int64_t ldx, int64_t ldy)
             {
                 Dev &d = shards_[size_t(dev)];
-#if ORACLE_GPU_DNNL
-                // n == 1 NEVER goes to oneDNN. Measured on oneDNN 3.11.2 /
-                // Arc B70: a matmul whose B has exactly one column silently
-                // ignores the offset of the B handle, so `x + (n-1)` — the
-                // last-token view the head GEMM and every decode step use —
-                // reads the wrong column and the logits are quietly wrong
-                // while every layer above is bitwise correct. Offset 0 is
-                // fine, and n >= 2 with an offset is fine; it is specifically
-                // the one-column case. `--no-dnnl` and the startup self-check
-                // below exist because of this bug: it cost a full bisect to
-                // find, and nothing about it is visible as an error.
-                if (!opt_.no_dnnl && n > 1)
+                // A one-column matmul ignores a nonzero B-handle offset on
+                // oneDNN 3.11.2. Pack the last-token view of a prefill, but
+                // decode already supplies a contiguous, offset-zero allocation.
+                if (n == 1 && ldx != 1)
                 {
-                    using dt = dnnl::memory::data_type;
-                    const dnnl::memory::desc a_md({out, in}, dt::bf16, dnnl::memory::dims{in, 1});
-                    const dnnl::memory::desc b_md({in, n}, dt::bf16, dnnl::memory::dims{ldx, 1});
-                    const dnnl::memory::desc c_md({out, n}, dt::f32, dnnl::memory::dims{ldy, 1});
+                    k_compact(d.q, X, d.pack, in, ldx);
+                    X = d.pack;
+                    ldx = 1;
+                }
+#if ORACLE_GPU_DNNL
+                if (!opt_.no_dnnl)
+                {
                     const std::array<int64_t, 5> key{out, in, n, ldx, ldy};
                     auto it = d.prims.find(key);
                     if (it == d.prims.end())
-                        it = make_prim(d, key, a_md, b_md, c_md);
+                    {
+                        using dt = dnnl::memory::data_type;
+                        using dims = dnnl::memory::dims;
+                        auto p = make_prim(d, {{out, in}, dt::bf16, dims{in, 1}},
+                                           {{in, n}, dt::bf16, dims{ldx, 1}},
+                                           {{out, n}, dt::f32, dims{ldy, 1}});
+                        it = d.prims.emplace(key, std::move(p)).first;
+                    }
                     execute_prim(d, it->second, W, X, Y);
                     return;
                 }
 #endif
                 if (n == 1)
-                {
-                    // Pack the live column unconditionally. Two reasons, both
-                    // load-bearing: it turns a stride-`ldx` read into a
-                    // contiguous one, and it puts the activation at offset 0 of
-                    // its own allocation — which is the one place oneDNN's
-                    // one-column path is safe (see the comment above; the bug
-                    // is that it drops a non-zero B-handle offset).
-                    k_compact(d.q, X, d.pack, in, ldx);
-#if ORACLE_GPU_DNNL
-                    if (!opt_.no_dnnl)
-                    {
-                        // measured on the real decode shapes: 1344 GB/s here
-                        // against 849 for the hand-written kernel below, on a
-                        // card that streams 1704
-                        using dt = dnnl::memory::data_type;
-                        const dnnl::memory::desc a_md({out, in}, dt::bf16,
-                                                      dnnl::memory::dims{in, 1});
-                        const dnnl::memory::desc b_md({in, 1}, dt::bf16,
-                                                      dnnl::memory::dims{1, 1});
-                        const dnnl::memory::desc c_md({out, 1}, dt::f32,
-                                                      dnnl::memory::dims{ldy, 1});
-                        const std::array<int64_t, 5> key{out, in, 1, 1, ldy};
-                        auto it = d.prims.find(key);
-                        if (it == d.prims.end())
-                            it = make_prim(d, key, a_md, b_md, c_md);
-                        execute_prim(d, it->second, W, d.pack, Y);
-                        return;
-                    }
-#endif
-                    k_gemv1(d.q, W, d.pack, Y, in, out, ldy);
-                    return;
-                }
-                k_gemv(d.q, W, X, Y, n, in, out, ldx, ldy);
+                    k_gemv1(d.q, W, X, Y, in, out, ldy);
+                else
+                    k_gemv(d.q, W, X, Y, n, in, out, ldx, ldy);
             }
 
 #if ORACLE_GPU_DNNL
@@ -3256,37 +3399,21 @@ namespace muse::gpu
                      bool accumulate)
             {
                 Dev &d = shards_[size_t(sh)];
-                using dt = dnnl::memory::data_type;
-                const dnnl::memory::desc a_md({ad[0], ad[1], ad[2]}, ta,
-                                              dnnl::memory::dims{as[0], as[1], as[2]});
-                const dnnl::memory::desc b_md({bd[0], bd[1], bd[2]}, tb,
-                                              dnnl::memory::dims{bs[0], bs[1], bs[2]});
-                const dnnl::memory::desc c_md({cd[0], cd[1], cd[2]}, dt::f32,
-                                              dnnl::memory::dims{cs[0], cs[1], cs[2]});
-                const std::array<int64_t, 8> key{ad[0],  ad[1], ad[2], bd[2],
-                                                 cs[0],  cs[1], int64_t(accumulate),
-                                                 int64_t(ta == dt::bf16 ? 1 : 0)};
-                auto it = bprims_[size_t(sh)].find(key);
-                if (it == bprims_[size_t(sh)].end())
+                const std::array<int64_t, 18> key{
+                    ad[0], ad[1], ad[2], bd[0], bd[1], bd[2],
+                    as[0], as[1], as[2], bs[0], bs[1], bs[2], cs[0], cs[1], cs[2],
+                    int64_t(ta), int64_t(tb), int64_t(accumulate)};
+                auto it = d.bprims.find(key);
+                if (it == d.bprims.end())
                 {
-                    dnnl::primitive_attr attr;
-                    attr.set_deterministic(true); // see make_prim
-                    if (accumulate)
-                    {
-                        // C = C + A*B, so the second GEMM folds each key tile
-                        // into the running output without a separate add
-                        dnnl::post_ops po;
-                        po.append_sum(1.0f);
-                        attr.set_post_ops(po);
-                    }
-                    dnnl::matmul::primitive_desc pd(d.eng, a_md, b_md, c_md, attr);
-                    it = bprims_[size_t(sh)].emplace(key, dnnl::matmul(pd)).first;
+                    using dims = dnnl::memory::dims;
+                    auto p = make_prim(d, {{ad[0], ad[1], ad[2]}, ta, dims{as[0], as[1], as[2]}},
+                                       {{bd[0], bd[1], bd[2]}, tb, dims{bs[0], bs[1], bs[2]}},
+                                       {{cd[0], cd[1], cd[2]}, dnnl::memory::data_type::f32,
+                                        dims{cs[0], cs[1], cs[2]}}, accumulate);
+                    it = d.bprims.emplace(key, std::move(p)).first;
                 }
-                dnnl::memory am(a_md, d.eng, const_cast<void *>(A));
-                dnnl::memory bm(b_md, d.eng, const_cast<void *>(B));
-                dnnl::memory cm(c_md, d.eng, C);
-                it->second.execute(
-                    d.strm, {{DNNL_ARG_SRC, am}, {DNNL_ARG_WEIGHTS, bm}, {DNNL_ARG_DST, cm}});
+                execute_prim(d, it->second, A, B, C);
             }
 
             // ------------------------------------------------ --flash-prefill
@@ -3313,7 +3440,7 @@ namespace muse::gpu
             {
                 using dt = dnnl::memory::data_type;
                 Dev &d = shards_[size_t(sh)];
-                const int64_t FBQ = fbq_, FBK = fbk_;
+                const int64_t FBQ = std::min(fbq_, ld), FBK = fbk_;
                 // Every query head in this shard reads the same KV head, so the
                 // K/V operands broadcast across the batch. (Checked at startup;
                 // shards that would span several GQA groups do not take this
@@ -3332,7 +3459,7 @@ namespace muse::gpu
                     // key is masked to -inf, so its P entry is exactly 0 and
                     // its V row contributes nothing — and both are what let
                     // prewarm() claim to have warmed this tier.
-                    const int64_t rowsb = std::min(row_bucket(rows, FBQ), ld - t0);
+                    const int64_t rowsb = std::min(FBQ, ld - t0);
                     const int64_t qhi = pos0 + t0 + rows - 1;
                     const int64_t klo =
                         window > 0 ? std::max<int64_t>(0, pos0 + t0 - window + 1) : 0;
@@ -3464,6 +3591,24 @@ namespace muse::gpu
                 int64_t b = 64;
                 while (b < n)
                     b <<= 1;
+                return std::min(b, cap);
+            }
+
+            // A compact verify block and one extra width per octave keep
+            // oneDNN's shape set bounded without padding 1536 tokens to 2048.
+            static int64_t prefill_bucket(int64_t n, int64_t cap)
+            {
+                if (n == 1)
+                    return 1;
+                if (n <= 16)
+                    return std::min<int64_t>(16, cap);
+                int64_t b = 64;
+                while (b < n)
+                {
+                    if (b >= 128 && n <= b + b / 2)
+                        return std::min(b + b / 2, cap);
+                    b *= 2;
+                }
                 return std::min(b, cap);
             }
 
@@ -3661,7 +3806,7 @@ namespace muse::gpu
                     b.segf = dalloc<int32_t>(d, size_t(N));
                     b.posidx = dalloc<int32_t>(d, size_t(N * 4));
                     b.poswgt = dalloc<float>(d, size_t(N * 4));
-                    b.shuf = dalloc<int32_t>(d, size_t(N * mu));
+                    b.shuf = dalloc<vision::ShuffleEntry>(d, size_t(N));
                     b.pix = dalloc<uint16_t>(d, size_t(N * vc.patch_dim()));
                     b.merged = dalloc<float>(d, size_t((N / mu + 1) * OH));
                     b.a1 = dalloc<float>(d, size_t((N / mu + 1) * P));
@@ -3689,7 +3834,10 @@ namespace muse::gpu
                     die("vision_features() before bind_vision()");
                 int64_t N = 0;
                 for (const auto &g : grids)
+                {
+                    vc.merged_rows(g);
                     N += g.tokens();
+                }
                 if (N > vmaxn_)
                     die("image needs " + std::to_string(N) + " patches, tower was bound for " +
                         std::to_string(vmaxn_));
@@ -3747,23 +3895,7 @@ namespace muse::gpu
                 }
 
                 // pixel-shuffle source map and the window permutation
-                std::vector<int32_t> shuf;
-                {
-                    int64_t in_off = 0;
-                    for (const auto &g : grids)
-                        for (int64_t f = 0; f < g.t; ++f)
-                            for (int64_t by = 0; by < g.h / vc.merge_size; ++by)
-                                for (int64_t bx = 0; bx < g.w / vc.merge_size; ++bx)
-                                    for (int64_t k = 0; k < mu; ++k)
-                                    {
-                                        const int64_t iy = by * vc.merge_size + k / vc.merge_size;
-                                        const int64_t ix = bx * vc.merge_size + k % vc.merge_size;
-                                        shuf.push_back(int32_t(in_off + f * g.h * g.w +
-                                                               iy * g.w + ix));
-                                    }
-                    for (const auto &g : grids)
-                        in_off += g.tokens();
-                }
+                const auto shuf = vision::shuffle_map(vc, grids);
                 const int64_t M = int64_t(shuf.size()) / mu;
 
                 std::vector<int32_t> w32(widx.begin(), widx.end());
@@ -3795,7 +3927,7 @@ namespace muse::gpu
                     d.q.memcpy(b.poswgt, pwf.data(), pwf.size() * 4);
                     d.q.memcpy(b.cosv, cosv.data(), cosv.size() * 4);
                     d.q.memcpy(b.sinv, sinv.data(), sinv.size() * 4);
-                    d.q.memcpy(b.shuf, shuf.data(), shuf.size() * 4);
+                    d.q.memcpy(b.shuf, shuf.data(), shuf.size() * sizeof(vision::ShuffleEntry));
                     d.q.wait();
 
                     // patch embed (no bias) + bilinear position table, ln_pre,
@@ -3926,12 +4058,20 @@ namespace muse::gpu
                 const int64_t ns = nshard_, H = dc.hidden_size, I = dc.intermediate_size;
                 const int64_t QD = dc.q_dim(), KD = dc.kv_dim(), D = dc.head_dim;
                 const int64_t taps = int64_t(dc.target_layer_ids.size());
-                if (H != cfg_->hidden_size)
-                    die("drafter/target hidden_size mismatch");
-                if (dc.num_attention_heads % ns || I % ns)
+                if (H != cfg_->hidden_size || (dc.selector_rank && dc.vocab_size != cfg_->vocab_size))
+                    die("drafter/target hidden or vocabulary size mismatch");
+                if (dc.mask_token_id < 0 || dc.mask_token_id >= cfg_->vocab_size)
+                    die("drafter mask token outside target vocabulary");
+                if (dc.selector_top_k > DRAFT_TILE || dc.block_size >= max_seq_)
+                    die("drafter selector or block exceeds engine capacity");
+                if (dc.num_attention_heads % ns || I % ns || H % ns)
                     die("drafter does not split " + std::to_string(ns) + " ways");
                 const int64_t QDs = QD / ns, Is = I / ns, Hs = H / ns;
                 auto bf = [](const st::Tensor &t) { return muse::bf16::as_bf16(t); };
+                draft_cap_ = dc.sliding_window > 0 ? std::min(dc.sliding_window, tap_cap_) : tap_cap_;
+                dselector_ = dw.selector;
+                if (dc.selector_rank)
+                    selector_proj_ = up(0, bf(*dw.selector.projection), size_t(dc.selector_rank * H));
 
                 // encoder.fc is [H, taps*H]: instead of concatenating the taps
                 // into an [n, taps*H] buffer (which is n*taps*H floats and
@@ -3959,6 +4099,8 @@ namespace muse::gpu
                 {
                     const auto &t = dw.layers[size_t(li)];
                     DLayer &g = dlayers_[size_t(li)];
+                    g.attention_conv.resize(size_t(ns));
+                    g.mlp_conv.resize(size_t(ns));
                     for (auto *arr : {&g.input_ln, &g.post_attn_ln, &g.q_norm, &g.k_norm})
                         arr->assign(size_t(ns), nullptr);
                     for (auto *arr : {&g.k, &g.v, &g.q, &g.mlp_gate, &g.mlp_up, &g.o,
@@ -3968,10 +4110,24 @@ namespace muse::gpu
                     {
                         const int d = int(sh);
                         const size_t k = size_t(sh);
+                        if (dc.sliding_window > 0)
+                        {
+                            g.cached_k.push_back(dalloc<float>(d, size_t(draft_cap_ * KD)));
+                            g.cached_v.push_back(dalloc<float>(d, size_t(draft_cap_ * KD)));
+                        }
                         g.input_ln[k] = up(d, bf(*t.input_ln), size_t(H));
                         g.post_attn_ln[k] = up(d, bf(*t.post_attn_ln), size_t(H));
                         g.q_norm[k] = up(d, bf(*t.q_norm), size_t(D));
                         g.k_norm[k] = up(d, bf(*t.k_norm), size_t(D));
+                        if (dc.conv_kernel_size)
+                        {
+                            auto upload_conv = [&](const dflash::Conv &cv) {
+                                return DConv{up(d, bf(*cv.base), size_t(2 * dc.conv_kernel_size * H)),
+                                             up(d, bf(*cv.projection), size_t(dc.conv_width() * H))};
+                            };
+                            g.attention_conv[k] = upload_conv(t.attention_conv);
+                            g.mlp_conv[k] = upload_conv(t.mlp_conv);
+                        }
                         // k/v stay BF16 even in the Q8 drafter tier: they are
                         // the only drafter GEMMs whose row count is the context
                         // length rather than the block, so they cannot use the
@@ -4009,45 +4165,60 @@ namespace muse::gpu
                 rc.head_dim = dc.head_dim;
                 rc.rope_theta = dc.rope_theta;
                 rc.max_position_embeddings = dc.max_position_embeddings;
-                muse::RopeTable rt = muse::build_rope_table(rc, max_seq_, false, prec::Dtype::BF16);
+                const bool shared_rope = D == cfg_->head_dim && dc.rope_theta == cfg_->rope_theta;
+                muse::RopeTable rt;
+                if (!shared_rope)
+                    rt = muse::build_rope_table(rc, max_seq_, false, prec::Dtype::BF16);
                 std::vector<float> c32(rt.cos.size()), s32(rt.sin.size());
                 for (size_t i = 0; i < rt.cos.size(); ++i)
                 {
                     c32[i] = float(rt.cos[i]);
                     s32[i] = float(rt.sin[i]);
                 }
-                const int64_t B = dc.block_size, S = tap_cap_ + B;
+                const int64_t B = dc.block_size, S = draft_cap_ + B;
+                const int64_t tiles = (cfg_->vocab_size / ns + DRAFT_TILE - 1) / DRAFT_TILE;
+                const int64_t padded = q8_asst_ ? std::max<int64_t>(B, 2 * TM) : B;
                 drope_cos_.assign(size_t(ns), nullptr);
                 drope_sin_.assign(size_t(ns), nullptr);
                 dbuf_.assign(size_t(ns), {});
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     const int d = int(sh);
-                    drope_cos_[size_t(sh)] = dalloc<float>(d, c32.size());
-                    drope_sin_[size_t(sh)] = dalloc<float>(d, s32.size());
-                    shards_[size_t(sh)].q.memcpy(drope_cos_[size_t(sh)], c32.data(),
-                                                 c32.size() * 4);
-                    shards_[size_t(sh)].q.memcpy(drope_sin_[size_t(sh)], s32.data(),
-                                                 s32.size() * 4);
+                    drope_cos_[size_t(sh)] = shared_rope ? shards_[size_t(sh)].rope_cos
+                                                          : dalloc<float>(d, c32.size());
+                    drope_sin_[size_t(sh)] = shared_rope ? shards_[size_t(sh)].rope_sin
+                                                          : dalloc<float>(d, s32.size());
+                    if (!shared_rope)
+                    {
+                        shards_[size_t(sh)].q.memcpy(drope_cos_[size_t(sh)], c32.data(), c32.size() * 4);
+                        shards_[size_t(sh)].q.memcpy(drope_sin_[size_t(sh)], s32.data(), s32.size() * 4);
+                    }
                     DBuf &b = dbuf_[size_t(sh)];
-                    b.ctx = dalloc<float>(d, size_t((tap_cap_ + B) * H));
-                    b.ctxb = dalloc<uint16_t>(d, size_t((tap_cap_ + B) * H));
-                    b.tapbuf = dalloc<uint16_t>(d, size_t((tap_cap_ + B) * (H / ns)));
+                    b.ctx = dalloc<float>(d, size_t(draft_cap_ * H));
+                    b.ctxb = dalloc<uint16_t>(d, size_t(padded * H));
+                    b.tapbuf = dalloc<uint16_t>(d, size_t(draft_cap_ * (H / ns)));
                     b.h = dalloc<float>(d, size_t(B * H));
                     b.xn = dalloc<float>(d, size_t(B * H));
                     b.kvin = dalloc<uint16_t>(d, size_t(S * H));
+                    shards_[size_t(sh)].q.memset(b.kvin, 0, size_t(S * H) * 2);
                     b.Q = dalloc<float>(d, size_t(B * QDs));
-                    b.Qb = dalloc<uint16_t>(d, size_t(B * QDs));
-                    b.K = dalloc<float>(d, size_t(S * KD));
-                    b.V = dalloc<float>(d, size_t(S * KD));
+                    // The bucket-padded GEMMs write after the cached prefix.
+                    const int64_t kvrows = S + (dc.sliding_window > 0 ? draft_cap_ : 0);
+                    b.K = dalloc<float>(d, size_t(kvrows * KD));
+                    b.V = dalloc<float>(d, size_t(kvrows * KD));
                     b.O = dalloc<float>(d, size_t(B * QDs));
-                    b.Ob = dalloc<uint16_t>(d, size_t(B * QDs));
+                    b.Ob = dalloc<uint16_t>(d, size_t(padded * QDs));
                     b.mix = dalloc<float>(d, size_t(B * H));
                     b.G = dalloc<float>(d, size_t(B * Is));
                     b.U = dalloc<float>(d, size_t(B * Is));
-                    b.Gb = dalloc<uint16_t>(d, size_t(B * Is));
+                    b.Gb = dalloc<uint16_t>(d, size_t(padded * Is));
                     b.sc = dalloc<float>(d, size_t(B * (QD / ns / D) * S));
                     b.logits = dalloc<float>(d, size_t((B - 1) * (cfg_->vocab_size / ns)));
+                    b.top = dalloc<DraftCandidate>(d, size_t((B - 1) * tiles * dc.selector_top_k));
+                    if (dc.conv_width())
+                        b.delta = dalloc<float>(d, size_t(B * dc.conv_width()));
+                    if (dc.selector_rank && sh == 0)
+                        b.projected = dalloc<float>(d, size_t((B - 1) * dc.selector_rank));
                     shards_[size_t(sh)].q.wait();
                 }
                 if (opt_.verbose)
@@ -4056,6 +4227,32 @@ namespace muse::gpu
                                  "%.2f GiB\n",
                                  (long long)dc.num_hidden_layers, (long long)B,
                                  (long long)(B - 1), double(wbytes_ - tbytes_) / 1073741824.0);
+            }
+
+            void draft_input(int sh, const DConv &conv)
+            {
+                const auto &c = dcfg_;
+                auto &q = shards_[size_t(sh)].q;
+                auto &b = dbuf_[size_t(sh)];
+                k_round(q, b.xn, b.ctxb, c.block_size * c.hidden_size);
+                if (!conv.projection)
+                    return;
+                gemm_rm(sh, conv.projection, b.ctxb, b.delta, c.block_size, c.hidden_size,
+                        c.conv_width());
+                k_dconv(q, b.xn, conv.base, b.delta, b.ctxb, nullptr, c.block_size, c.hidden_size,
+                        c.conv_kernel_size, c.conv_group_size);
+            }
+
+            void draft_residual(int sh, const DConv &conv)
+            {
+                const auto &c = dcfg_;
+                auto &q = shards_[size_t(sh)].q;
+                auto &b = dbuf_[size_t(sh)];
+                if (conv.base)
+                    k_dconv(q, b.mix, conv.base, b.delta, nullptr, b.h, c.block_size, c.hidden_size,
+                            c.conv_kernel_size, c.conv_group_size);
+                else
+                    k_dresid(q, b.h, b.mix, c.block_size * c.hidden_size);
             }
 
             DraftResult draft(int64_t n, int64_t anchor, int64_t pos0) override
@@ -4071,7 +4268,8 @@ namespace muse::gpu
                 const float scaling = float(1.0 / std::sqrt(double(D)));
                 if (dlayers_.empty())
                     die("draft() before bind_drafter()");
-
+                if (anchor < 0 || anchor >= V || n < 1 || pos0 != n || n > max_seq_ - B)
+                    die("invalid draft anchor or block outside --max-seq");
 
                 dtA_ = std::chrono::steady_clock::now();
                 // Only the last `window` context positions can be attended:
@@ -4084,12 +4282,16 @@ namespace muse::gpu
                     dc.sliding_window > 0 ? std::min<int64_t>(n, dc.sliding_window) : n;
                 const int64_t kbase = n - W;
                 const int64_t S = W + B;
-                const int64_t Wb = std::min(row_bucket(W, tap_cap_), tap_cap_);
-                const int64_t Sb = std::min(row_bucket(S, tap_cap_ + B), tap_cap_ + B);
+                // A rollback can expose older rows than the ring contains.
+                // In that case rebuild the window from the larger tap ring.
+                const int64_t kept = kbase < draft_begin_ ? 0 :
+                    std::clamp<int64_t>(draft_end_ - kbase, 0, W);
+                const int64_t fresh = W - kept;
+                const int64_t Wb = row_bucket(fresh, draft_cap_);
+                const int64_t Sb = row_bucket(fresh + B, draft_cap_ + B);
+                draft_end_ = 0;
 
-                // ---- context: ctx[W,H] = sum_k tap_k[W,H] . Wk^T, each shard
-                //      owning a slice of the input, then one all-reduce.
-                for (int64_t sh = 0; sh < ns; ++sh)
+                for (int64_t sh = 0; fresh && sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
                     DBuf &b = dbuf_[size_t(sh)];
@@ -4097,8 +4299,7 @@ namespace muse::gpu
                     {
                         // gather this shard's column slice of the window out of
                         // the tap ring, then one clean GEMM over it
-                        k_gather_ring(d.q, d.taps[size_t(k)], b.tapbuf, Wb, Hs, H, sh * Hs,
-                                      tap_cap_, kbase);
+                        k_gather_ring(d.q, d.taps[size_t(k)], b.tapbuf, Wb, Hs, tap_cap_, kbase + kept);
                         bmm(int(sh), b.tapbuf, dnnl::memory::data_type::bf16, {1, Wb, Hs},
                             {Wb * Hs, Hs, 1}, enc_[size_t(sh)][size_t(k)],
                             dnnl::memory::data_type::bf16, {1, Hs, H}, {Hs * H, 1, Hs}, b.ctx,
@@ -4108,20 +4309,22 @@ namespace muse::gpu
                 for (auto &sh_ : shards_) sh_.q.wait();
                 dt_ctx_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - dtA_).count();
                 dtA_ = std::chrono::steady_clock::now();
-                all_reduce_buf(W * H, [&](int sh) { return dbuf_[size_t(sh)].ctx; });
+                all_reduce_buf(fresh * H, [&](int sh) { return dbuf_[size_t(sh)].ctx; });
+                std::vector<int32_t> ids(size_t(B), int32_t(dc.mask_token_id));
+                ids[0] = int32_t(anchor);
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
                     DBuf &b = dbuf_[size_t(sh)];
-                    k_dnorm(d.q, b.ctx, enc_norm_[size_t(sh)], b.ctx, W, H, H, H,
-                            dc.rms_norm_eps);
+                    if (fresh)
+                    {
+                        k_dnorm(d.q, b.ctx, enc_norm_[size_t(sh)], b.ctx, fresh, H, H, H,
+                                dc.rms_norm_eps);
+                        k_round(d.q, b.ctx, b.kvin, fresh * H);
+                    }
                     // the block: [anchor, MASK x (B-1)], embedded with the
                     // target's RAW table (not the normed-embedding forward)
-                    std::vector<int32_t> ids(static_cast<size_t>(B));
-                    ids[0] = int32_t(anchor);
-                    for (int64_t i = 1; i < B; ++i)
-                        ids[size_t(i)] = int32_t(dc.mask_token_id);
-                    d.q.memcpy(d.ids, ids.data(), size_t(B) * 4).wait();
+                    d.q.memcpy(d.ids, ids.data(), size_t(B) * 4);
                     k_embed_rm(d.q, embed_[size_t(sh)], d.ids, b.h, B, H);
                 }
 
@@ -4138,21 +4341,23 @@ namespace muse::gpu
                         // k/v see [projected context ++ normed block]; q sees
                         // the block only, and the context does NOT go through
                         // input_layernorm
-                        k_round(d.q, b.ctx, b.kvin, W * H);
-                        k_round(d.q, b.xn, b.kvin + W * H, B * H);
-                        k_round(d.q, b.xn, b.ctxb, B * H); // q input
+                        draft_input(int(sh), l.attention_conv[size_t(sh)]);
+                        d.q.memcpy(b.kvin + fresh * H, b.ctxb, size_t(B * H) * 2);
                         gemm_rm(int(sh), l.q[size_t(sh)], b.ctxb, b.Q, B, H, QDs);
-                        gemm_rm(int(sh), l.k[size_t(sh)], b.kvin, b.K, Sb, H, KD);
-                        gemm_rm(int(sh), l.v[size_t(sh)], b.kvin, b.V, Sb, H, KD);
+                        float *keys = b.K + kept * KD;
+                        gemm_rm(int(sh), l.k[size_t(sh)], b.kvin, keys, Sb, H, KD);
+                        gemm_rm(int(sh), l.v[size_t(sh)], b.kvin, b.V + kept * KD, Sb, H, KD);
                         k_dnorm(d.q, b.Q, l.q_norm[size_t(sh)], b.Q, B * nqs, D, D, D,
                                 dc.rms_norm_eps);
-                        k_dnorm(d.q, b.K, l.k_norm[size_t(sh)], b.K, S * nkv, D, D, D,
+                        k_dnorm(d.q, keys, l.k_norm[size_t(sh)], keys, (fresh + B) * nkv, D, D, D,
                                 dc.rms_norm_eps);
                         k_drope(d.q, b.Q, B, nqs, D, drope_cos_[size_t(sh)],
                                 drope_sin_[size_t(sh)], pos0);
-                        // key row j is at absolute position kbase + j
-                        k_drope(d.q, b.K, S, nkv, D, drope_cos_[size_t(sh)],
-                                drope_sin_[size_t(sh)], kbase);
+                        k_drope(d.q, keys, fresh + B, nkv, D, drope_cos_[size_t(sh)],
+                                drope_sin_[size_t(sh)], kbase + kept);
+                        if (dc.sliding_window > 0)
+                            k_draft_cache(d.q, b.K, b.V, l.cached_k[size_t(sh)], l.cached_v[size_t(sh)],
+                                          kbase, W, kept, draft_cap_, KD);
                         k_dattn(d.q, b.Q, b.K, b.V, b.O, b.sc, B, S, nqs, nkv, D, pos0, window,
                                 scaling, sh * nqs, nq / nkv, kbase);
                         k_round(d.q, b.O, b.Ob, B * QDs);
@@ -4163,10 +4368,10 @@ namespace muse::gpu
                     {
                         Dev &d = shards_[size_t(sh)];
                         DBuf &b = dbuf_[size_t(sh)];
-                        k_dresid(d.q, b.h, b.mix, B * H);
+                        draft_residual(int(sh), l.attention_conv[size_t(sh)]);
                         k_dnorm(d.q, b.h, l.post_attn_ln[size_t(sh)], b.xn, B, H, H, H,
                                 dc.rms_norm_eps);
-                        k_round(d.q, b.xn, b.ctxb, B * H);
+                        draft_input(int(sh), l.mlp_conv[size_t(sh)]);
                         gemm_rm(int(sh), l.mlp_gate[size_t(sh)], b.ctxb, b.G, B, H, Is);
                         gemm_rm(int(sh), l.mlp_up[size_t(sh)], b.ctxb, b.U, B, H, Is);
                         k_swiglu_flat(d.q, b.G, b.U, b.Gb, B * Is);
@@ -4174,15 +4379,18 @@ namespace muse::gpu
                     }
                     all_reduce_buf(B * H, [&](int sh) { return dbuf_[size_t(sh)].mix; });
                     for (int64_t sh = 0; sh < ns; ++sh)
-                        k_dresid(shards_[size_t(sh)].q, dbuf_[size_t(sh)].h,
-                                 dbuf_[size_t(sh)].mix, B * H);
+                        draft_residual(int(sh), l.mlp_conv[size_t(sh)]);
                 }
 
                 for (auto &sh_ : shards_) sh_.q.wait();
                 dt_layers_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - dtA_).count();
                 dtA_ = std::chrono::steady_clock::now();
                 // final norm, then the target's BARE lm_head over rows 1..B-1
-                std::vector<float> lg(static_cast<size_t>((B - 1) * V));
+                const int64_t K = dc.selector_top_k, R = dc.selector_rank;
+                const int64_t per_row = ((Vs + DRAFT_TILE - 1) / DRAFT_TILE) * K;
+                const int64_t per_shard = (B - 1) * per_row;
+                std::vector<DraftCandidate> local(size_t(ns * per_shard));
+                std::vector<float> projected(size_t((B - 1) * R));
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
@@ -4190,30 +4398,38 @@ namespace muse::gpu
                     k_dnorm(d.q, b.h, dfinal_norm_[size_t(sh)], b.h, B, H, H, H,
                             dc.rms_norm_eps);
                     k_round(d.q, b.h + H, b.ctxb, (B - 1) * H);
+                    if (R && sh == 0)
+                        gemm_rm(0, selector_proj_, b.ctxb, b.projected, B - 1, H, R);
                     gemm_rm(int(sh), lm_head_[size_t(sh)], b.ctxb, b.logits, B - 1, H, Vs);
+                    k_draft_topk(d.q, b.logits, b.top, B - 1, Vs, sh * Vs, K);
+                    d.q.memcpy(local.data() + sh * per_shard, b.top,
+                               size_t(per_shard) * sizeof(DraftCandidate));
+                    if (R && sh == 0)
+                        d.q.memcpy(projected.data(), b.projected, projected.size() * sizeof(float));
                 }
-                for (int64_t sh = 0; sh < ns; ++sh)
-                {
-                    std::vector<float> part(static_cast<size_t>((B - 1) * Vs));
-                    shards_[size_t(sh)]
-                        .q.memcpy(part.data(), dbuf_[size_t(sh)].logits, part.size() * 4)
-                        .wait();
-                    for (int64_t r = 0; r < B - 1; ++r)
-                        std::memcpy(&lg[size_t(r * V + sh * Vs)], &part[size_t(r * Vs)],
-                                    size_t(Vs) * 4);
-                }
-                dt_head_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - dtA_).count();
+                for (auto &sh : shards_)
+                    sh.q.wait();
                 DraftResult out;
                 out.anchor = anchor;
                 out.tokens.resize(size_t(B - 1));
+                std::vector<DraftCandidate> row(size_t(ns * per_row));
+                int64_t prev = anchor;
                 for (int64_t r = 0; r < B - 1; ++r)
                 {
-                    const float *row = &lg[size_t(r * V)];
-                    int64_t best = 0;
-                    for (int64_t v = 1; v < V; ++v)
-                        if (row[v] > row[best])
-                            best = v;
-                    out.tokens[size_t(r)] = best;
+                    for (int64_t sh = 0; sh < ns; ++sh)
+                        std::copy_n(local.data() + sh * per_shard + r * per_row, per_row,
+                                    row.data() + sh * per_row);
+                    std::partial_sort(row.begin(), row.begin() + K, row.end());
+                    prev = dflash::select_token(dc, dselector_, prev,
+                                                R ? projected.data() + r * R : nullptr,
+                                                row.data(), prec::Dtype::BF16);
+                    out.tokens[size_t(r)] = prev;
+                }
+                dt_head_ += std::chrono::duration<double>(std::chrono::steady_clock::now() - dtA_).count();
+                if (dc.sliding_window > 0)
+                {
+                    draft_begin_ = kbase;
+                    draft_end_ = n;
                 }
                 return out;
             }
@@ -4232,40 +4448,20 @@ namespace muse::gpu
             void forward_block(const int64_t *block_ids, int64_t pos0, int64_t n,
                                float *out_logits_last, float *out_logits_all = nullptr)
             {
+                if (n <= 0 || n > block_ || pos0 < 0 || pos0 > max_seq_ - n)
+                    die("target block outside --max-seq or scratch capacity");
                 const Config &c = *cfg_;
                 const int64_t H = c.hidden_size, I = c.intermediate_size, D = c.head_dim;
-                const int64_t nq = c.num_attention_heads, nkv = c.num_key_value_heads;
-                const int64_t QD = c.q_dim(), KD = c.kv_dim(), groups = c.kv_groups();
+                const int64_t nq = c.num_attention_heads, nkv = c.num_key_value_heads / kv_split_;
+                const int64_t QD = c.q_dim(), KD = nkv * D, groups = c.kv_groups();
                 const int64_t V = c.vocab_size, ns = nshard_;
                 const int64_t QDs = QD / ns, Is = I / ns, Vs = V / ns, nqs = nq / ns;
                 const float scaling = float(1.0 / std::sqrt(double(D)));
                 const float qk_scale = float(c.qk_scale_factor);
-                // Leading dimension of every activation buffer for THIS block.
-                // A single live column needs no stride at all, and giving it
-                // one is expensive: oneDNN then writes each of the ~20k outputs
-                // 512 bytes apart, and every elementwise kernel and norm reads
-                // scattered. Collapsing to 1 at decode makes the whole step
-                // contiguous; the buffers are allocated [dim, block] so a
-                // 1-column view always fits. Prefill (n > 1) is unchanged.
-                const int64_t B = (n == 1) ? 1 : block_;
-                // GEMM width for this block, rounded up to a power of two.
-                //
-                // Every output column of a GEMM is independent, so computing a
-                // few extra and never reading them changes no result — and it
-                // collapses the set of oneDNN primitive shapes a serving
-                // workload can ask for from "one per distinct prompt length"
-                // to log2(block). That matters because a cold shape is not
-                // free and it is not local: oneDNN builds a primitive and its
-                // workspace out of its OWN allocator, which dalloc()'s seal
-                // cannot see, so an un-warmed width is both a stall and a
-                // hole in the allocation guarantee. The drafter measured the
-                // stall at 539-990 ms per round before its context widths were
-                // bucketed the same way.
-                //
-                // Below the arithmetic-intensity knee the extra columns are
-                // nearly free: a 20-token chunk and a 64-token chunk stream
-                // the same weights, which is the whole cost at that width.
-                const int64_t NG = (n == 1) ? 1 : row_bucket(n, block_);
+                // Use the warmed GEMM width as the stride too. In particular
+                // a verification block shouldn't stride by the prefill chunk.
+                const int64_t B = prefill_bucket(n, block_), NG = B;
+                draft_end_ = std::min(draft_end_, pos0);
 
                 std::vector<int32_t> h_ids(static_cast<size_t>(n));
                 for (int64_t t = 0; t < n; ++t)
@@ -4278,7 +4474,7 @@ namespace muse::gpu
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
-                    d.q.memcpy(d.ids, h_ids.data(), size_t(n) * 4).wait();
+                    d.q.memcpy(d.ids, h_ids.data(), size_t(n) * 4);
                     k_embed(d.q, embed_[size_t(sh)], d.ids, d.h, n, H, B);
                     k_rmsnorm_f32(d.q, d.h, d.h, n, H, B, c.rms_norm_eps);
                 }
@@ -4317,8 +4513,8 @@ namespace muse::gpu
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
                         Dev &d = shards_[size_t(sh)];
-                        k_rmsnorm_auto(d.q, d.h, l.input_ln[size_t(sh)], d.xb, n, 1, H, B,
-                                       c.rms_norm_eps, NK::Centered);
+                        k_sandwich_norm(d.q, d.h, l.input_ln[size_t(sh)], d.xb, n, H, B,
+                                        c.rms_norm_eps);
                     }
                     toc(S_NORM);
 
@@ -4355,19 +4551,19 @@ namespace muse::gpu
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
                         Dev &d = shards_[size_t(sh)];
-                        // shard sh owns q heads [sh*nqs, (sh+1)*nqs); the KV
-                        // cache is replicated, so the kernel needs the global
-                        // head offset to pick the right GQA group
+                        // An unsharded cache needs the global Q-head offset;
+                        // a sharded one starts with this shard's first group.
+                        const int64_t head0 = kv_split_ == 1 ? sh * nqs : 0;
 #if ORACLE_GPU_DNNL
                         if (n > 1 && flash_prefill_)
                             attention_flash(int(sh), l, n, pos0, nqs, D, KD, B, groups, l.cap,
-                                            window, scaling, sh * nqs);
+                                            window, scaling, head0);
                         else
 #endif
                             if (n > 1 && tiled_attn_)
                             k_attention_tiled(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.of,
                                               n, nqs, D, KD, B, pos0, groups, l.cap, window,
-                                              scaling, sh * nqs, attn_bq_, attn_bk_);
+                                              scaling, head0, attn_bq_, attn_bk_);
                         else if (n == 1 && flash_decode_ && pos0 + 1 > fd_min_ctx_)
                         {
                             // split by shape only (context length), never by a
@@ -4386,49 +4582,49 @@ namespace muse::gpu
                                 k_attn_decode_split_g<8>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (fd_hpg_ >= 4 && nqs % 4 == 0 && groups % 4 == 0)
                                 k_attn_decode_split_g<4>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (fd_hpg_ >= 2 && nqs % 2 == 0 && groups % 2 == 0)
                                 k_attn_decode_split_g<2>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (D == 4 * SG && fd_kpi_ >= 4)
                                 k_attn_decode_split<4, 4, false>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (D == 4 * SG)
                                 k_attn_decode_split<1, 4, false>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (D == 2 * SG)
                                 k_attn_decode_split<1, 2, false>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else if (D == SG)
                                 k_attn_decode_split<1, 1, false>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             else
                                 k_attn_decode_split<1, 1, true>(
                                     d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
                                     d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    sh * nqs, nspc);
+                                    head0, nspc);
                             k_attn_decode_combine(d.q, d.pm, d.pl, d.pa, d.of, nqs, D, B,
                                                   std::max<int64_t>(1, nsp));
                         }
                         else
                             k_attention(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.of, n,
                                         nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                        sh * nqs);
+                                        head0);
                     }
                     toc(S_ATTN);
 
@@ -4437,9 +4633,7 @@ namespace muse::gpu
                     {
                         Dev &d = shards_[size_t(sh)];
                         k_out_gate(d.q, d.of, d.gf, d.ob, QDs, n, B);
-                        // column-sharded: each shard sums over its own QDs
-                        // slice, so xf is a PARTIAL until the all-reduce
-                        gemm(int(sh), l.o[size_t(sh)], d.ob, d.xf, NG, QDs, H, B, B);
+                        gemm(int(sh), l.o[size_t(sh)], d.ob, partial(sh, n, B), NG, QDs, H, B, B);
                     }
                     toc(S_OPROJ);
                     tic();
@@ -4449,9 +4643,8 @@ namespace muse::gpu
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
                         Dev &d = shards_[size_t(sh)];
-                        k_rmsnorm_auto(d.q, d.xf, l.post_attn_ln[size_t(sh)], d.xb, n, 1, H, B,
-                                       c.post_norm_eps, NK::Centered);
-                        k_residual(d.q, d.h, d.xb, H, n, B);
+                        k_sandwich_norm(d.q, d.xf, l.post_attn_ln[size_t(sh)], d.xb, n, H, B,
+                                        c.post_norm_eps, d.h);
                     }
                     toc(S_OPROJ);
 
@@ -4459,12 +4652,12 @@ namespace muse::gpu
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
                         Dev &d = shards_[size_t(sh)];
-                        k_rmsnorm_auto(d.q, d.h, l.pre_ff_ln[size_t(sh)], d.xb, n, 1, H, B,
-                                       c.rms_norm_eps, NK::Centered);
+                        k_sandwich_norm(d.q, d.h, l.pre_ff_ln[size_t(sh)], d.xb, n, H, B,
+                                        c.rms_norm_eps);
                         gemm(int(sh), l.mlp_gate[size_t(sh)], d.xb, d.g1, NG, H, Is, B, B);
                         gemm(int(sh), l.mlp_up[size_t(sh)], d.xb, d.u1, NG, H, Is, B, B);
                         k_swiglu(d.q, d.g1, d.u1, d.g1b, Is, n, B);
-                        gemm(int(sh), l.mlp_down[size_t(sh)], d.g1b, d.xf, NG, Is, H, B, B);
+                        gemm(int(sh), l.mlp_down[size_t(sh)], d.g1b, partial(sh, n, B), NG, Is, H, B, B);
                     }
                     toc(S_MLP);
                     tic();
@@ -4474,9 +4667,8 @@ namespace muse::gpu
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
                         Dev &d = shards_[size_t(sh)];
-                        k_rmsnorm_auto(d.q, d.xf, l.post_ff_ln[size_t(sh)], d.xb, n, 1, H, B,
-                                       c.post_norm_eps, NK::Centered);
-                        k_residual(d.q, d.h, d.xb, H, n, B);
+                        k_sandwich_norm(d.q, d.xf, l.post_ff_ln[size_t(sh)], d.xb, n, H, B,
+                                        c.post_norm_eps, d.h);
                     }
                     toc(S_MLP);
                     // capture AFTER the layer's final residual: the drafter
@@ -4486,7 +4678,9 @@ namespace muse::gpu
                             for (int64_t sh = 0; sh < ns; ++sh)
                             {
                                 Dev &d = shards_[size_t(sh)];
-                                k_pack2d_at(d.q, d.h, d.taps[k], H, n, B, pos0, tap_cap_);
+                                const int64_t Hs = H / ns;
+                                k_pack2d_at(d.q, d.h + sh * Hs * B, d.taps[k], Hs, n, B, pos0,
+                                            tap_cap_);
                             }
                     if (trace_dir_)
                     {
@@ -4517,19 +4711,12 @@ namespace muse::gpu
                                        c.rms_norm_eps, NK::Plain);
                         gemm(int(sh), lm_head_[size_t(sh)], d.xb, d.logits, n, H, Vs, B, n);
                         k_softcap(d.q, d.logits, Vs * n, float(c.output_multiplier),
-                                  float(c.final_logit_softcapping));
+                                  float(c.final_logit_softcapping), d.xfer, n);
+                        d.q.ext_oneapi_memcpy2d(out_logits_all + sh * Vs, size_t(V) * 4,
+                                                d.xfer, size_t(Vs) * 4, size_t(Vs) * 4, size_t(n));
                     }
-                    std::vector<float> part(static_cast<size_t>(Vs * n));
-                    for (int64_t sh = 0; sh < ns; ++sh)
-                    {
-                        shards_[size_t(sh)]
-                            .q.memcpy(part.data(), shards_[size_t(sh)].logits, part.size() * 4)
-                            .wait();
-                        for (int64_t o = 0; o < Vs; ++o)
-                            for (int64_t t = 0; t < n; ++t)
-                                out_logits_all[size_t(t * V + sh * Vs + o)] =
-                                    part[size_t(o * n + t)];
-                    }
+                    for (auto &sh : shards_)
+                        sh.q.wait();
                     if (out_logits_last)
                         std::memcpy(out_logits_last, out_logits_all + size_t((n - 1) * V),
                                     size_t(V) * 4);
@@ -4552,8 +4739,9 @@ namespace muse::gpu
                 for (int64_t sh = 0; sh < ns; ++sh)
                     shards_[size_t(sh)]
                         .q.memcpy(out_logits_last + sh * Vs, shards_[size_t(sh)].logits,
-                                  size_t(Vs) * 4)
-                        .wait();
+                                  size_t(Vs) * 4);
+                for (auto &sh : shards_)
+                    sh.q.wait();
                 toc(S_HEAD);
             }
 
@@ -4781,6 +4969,7 @@ namespace muse::gpu
             std::vector<sycl::device> used_;
             sycl::context ctx_;
             int ngpu_ = 1, nshard_ = 1;
+            int64_t kv_split_ = 1;
             bool decode_gemv_ = false;
             // MUSE_GPU_KTIME: device-side timing of the Q8 decode GEMVs, so
             // "the kernel is fast in isolation but the step is slow" can be
@@ -4845,6 +5034,9 @@ namespace muse::gpu
             bool flash_prefill_ = false;
             // ---- DFlash drafter state (empty until bind_drafter) ----
             dflash::Config dcfg_;
+            int64_t draft_cap_ = 0, draft_begin_ = 0, draft_end_ = 0;
+            dflash::Selector dselector_; // Only 16 codebook rows per slot; leave them mmap'd.
+            uint16_t *selector_proj_ = nullptr;
             std::vector<DLayer> dlayers_;
             std::vector<std::vector<uint16_t *>> enc_; // [shard][tap] col-sharded fc block
             std::vector<uint16_t *> enc_norm_, dfinal_norm_;
@@ -4864,8 +5056,9 @@ namespace muse::gpu
             {
                 float *ctx = nullptr, *h = nullptr, *xn = nullptr, *Q = nullptr, *K = nullptr;
                 float *V = nullptr, *O = nullptr, *mix = nullptr, *G = nullptr, *U = nullptr;
-                float *sc = nullptr, *logits = nullptr;
-                uint16_t *ctxb = nullptr, *kvin = nullptr, *Qb = nullptr, *Ob = nullptr,
+                float *sc = nullptr, *logits = nullptr, *delta = nullptr, *projected = nullptr;
+                DraftCandidate *top = nullptr;
+                uint16_t *ctxb = nullptr, *kvin = nullptr, *Ob = nullptr,
                          *Gb = nullptr, *tapbuf = nullptr;
             };
             std::vector<DBuf> dbuf_;
@@ -4884,15 +5077,13 @@ namespace muse::gpu
                 float *merged = nullptr, *a1 = nullptr, *a2 = nullptr, *out = nullptr;
                 uint16_t *bstage = nullptr, *pix = nullptr;
                 int32_t *widx = nullptr, *seg = nullptr, *segf = nullptr, *cuw = nullptr;
-                int32_t *cuf = nullptr, *posidx = nullptr, *shuf = nullptr;
+                int32_t *cuf = nullptr, *posidx = nullptr;
+                vision::ShuffleEntry *shuf = nullptr;
             };
             std::vector<VBuf> vbuf_;
             std::vector<float> vfeat_;
             std::vector<int64_t> vpos_at_;
             int64_t fbq_ = 512, fbk_ = 512;
-#if ORACLE_GPU_DNNL
-            std::vector<std::map<std::array<int64_t, 8>, dnnl::matmul>> bprims_;
-#endif
             float *host_ring_ = nullptr; // pinned staging, ns * block * H floats
             bool xfer_serial_ = false;   // MUSE_GPU_XFER=serial: one leg at a time
             const char *trace_dir_ = nullptr;

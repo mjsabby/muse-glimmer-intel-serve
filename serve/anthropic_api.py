@@ -123,9 +123,10 @@ def to_openai_body(body: dict) -> dict:
     thinking = body.get("thinking")
     if isinstance(thinking, dict):
         # Anthropic sends a token budget; this model takes a strength. Map the
-        # budget onto the four levels rather than inventing a fifth.
+        # budget onto the four levels. Disabled is different: the server's
+        # recipient grammar can exclude the reasoning channel entirely.
         if thinking.get("type") == "disabled":
-            out["reasoning_effort"] = "low"
+            out["reasoning_effort"] = "none"
         else:
             b = int(thinking.get("budget_tokens") or 0)
             out["reasoning_effort"] = ("low" if b and b < 2048 else
@@ -259,8 +260,9 @@ def mount_anthropic(app, runner, auth, run_blocking) -> None:
         tools = to_openai_tools(anth)
         from serve.media import split_parts
         plain, media = split_parts(msgs, runner.pre)
+        from serve.server import reasoning_of
         text = chatlib.render(runner.tok, plain, tools=tools,
-                              reasoning=runner.defaults.reasoning)
+                              reasoning=reasoning_of(to_openai_body(anth), runner.defaults))
         if media:
             from serve.media import expand_placeholders
             text = expand_placeholders(text, media, runner.eng.merge_unit)

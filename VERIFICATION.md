@@ -18,8 +18,8 @@ Gate counts, all green as of this writing:
 |---|---:|---|
 | `./run_tiny.sh` | 30 | CPU only |
 | `./run_gpu_gates.sh` | 30 | the B70 box |
-| `.venv/bin/python -m tests.serve_tests` | 42 | CPU only |
-| `.venv/bin/python -m tests.live_api_tests` | 33 | the box, a running server |
+| `.venv/bin/python -m tests.serve_tests` | 50 (2 specific to 1.5) | CPU only, cached tokenizer |
+| `.venv/bin/python -m tests.live_api_tests` | varies with optional image and near-ties | the box, a running server |
 
 ---
 
@@ -67,6 +67,61 @@ Checkpoints:
 |---|---|
 | `meta-models/Muse-Glimmer-30B` | `a4e59da52a7bc87ae7251dd5545c0dd437c44b68` |
 | `meta-models/Muse-Glimmer-30B-assistant` | `e8192f3a8f617f74be2ce220360c89ef4789f39f` |
+| `meta-models/Muse-Glimmer-1.5-30B` | `4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa` |
+| `meta-models/Muse-Glimmer-1.5-30B-assistant` | `f8417c127ef82fd30337acd210ea2a89c9f9f65c` |
+
+### Glimmer 1.5 on two Arc Pro B70s
+
+Same 1.5 BF16 target, no assistant, CPU sampling excluded, chunk 2048,
+65,536 allocated positions, both flash paths enabled. Mean tok/s over three
+warm repetitions. The baseline is the engine at `a5240cc`, not the old
+checkpoint or a llama.cpp run.
+
+| workload | before | after | change |
+|---|---:|---:|---:|
+| pp128 | 1008.78 | 1140.73 | +13.1% |
+| pp512 | 1930.35 | 2127.87 | +10.2% |
+| pp1024 | 2024.13 | 2324.89 | +14.9% |
+| pp1536 | 1820.61 | 2438.41 | +33.9% |
+| pp2048 | 2081.73 | 2441.95 | +17.3% |
+| pp4096 | 2022.27 | 2376.68 | +17.5% |
+| tg48 | 18.06 | 18.37 | +1.7% |
+
+```bash
+source /opt/intel/oneapi/setvars.sh
+M=meta-models/Muse-Glimmer-1.5-30B
+ZES_ENABLE_SYSMAN=1 .venv/bin/python tools/bench.py --model "$M" --gpus 2 \
+    --max-seq 65536 -p 128,512,1024,1536,2048,4096 -n 48 -r 3
+MUSE_MODEL="$M" .venv/bin/python -m tests.serve_tests
+.venv/bin/python -m tests.live_api_tests --spawn --model "$M" --assistant "$M-assistant" \
+    --max-seq 65536
+```
+
+With `./run.sh` (BF16 target, Q8 DFlash-2, CPU vision, no thinking),
+`/v1/chat/completions` reported the following decode rates, excluding prefill.
+Each request generated 128 tokens at temperature 0. Each of three repetitions
+followed the same primer, "Reply only with the word ready." The old engine
+cannot load this assistant, so these are absolute rates, not an A/B comparison.
+
+| user prompt | tok/s | accepted / proposed |
+|---|---:|---:|
+| Write a Python function to merge two sorted lists. Include type hints and a docstring. | 98.39 | 0.467 |
+| List the first 100 prime numbers in ascending order, separated by commas. | 157.16 | 0.787 |
+| Write a short story about an old lighthouse keeper who sees an unexpected light across the sea. | 21.65 | 0.050 |
+
+`py/ref_dflash.py --pure --load streamed` uses HF's backbone with the new
+convolutions and selector expressed in PyTorch. On `tools/prompts/code.ids`
+the f64 oracle agreed on the anchor and all 15 selected tokens; max absolute
+errors were 1.83e-13 on hidden states and 9.67e-13 on the bare head logits.
+For `py/ref_vision.py --video 4,112,168,7 --pure --load streamed`, the 192
+patches produced 12 merged rows; max f64 feature error was 2.53e-13.
+
+The GPU's cached and cold proposal paths agreed on all 15 slots after a
+7-row rejection at prompt lengths 53, 2040 and 4091, including both ring
+wraps. Q8 target + Q8 assistant prewarmed at 1,048,576 positions and served
+short requests with 5.09 GiB/card free. This is a capacity check, **not** a
+million-token retrieval result. The remaining historical measurements below
+are for 1.0 unless noted.
 
 ---
 
@@ -542,7 +597,7 @@ not how fast it is.
 
 Two suites, split by what they can prove without the weights.
 
-**`tests/serve_tests.py` — 41 checks, no GPU.** The engine is faked by a
+**`tests/serve_tests.py` — 46 checks, no GPU.** The engine is faked by a
 deterministic target *addressed by cache position*: the distribution after a
 cache of length L is a point mass on `script[L - prompt_len]`. That detail is
 the test. A fake that advanced a cursor per call passes the speculative accept
@@ -555,18 +610,19 @@ must be deserialized or the template `raise_exception`s; `<|eom|>` is not an
 eos id; the ATEM channel machine (reasoning never leaks into content, tool
 calls whole, truncated turns still emit); the recipient grammar (a forced tool
 name is the only legal recipient, `none` leaves no tool addressable, `self` is
-withdrawn after one use, the mask is `None` inside the body); greedy
+withdrawn after one use, hard no-thinking makes `self` illegal while direct
+answers and tools remain legal, the mask is `None` inside the body); greedy
 speculative output identical to greedy plain on the fake; raw `/v1/completions`
 using the prompt verbatim; and all three wire formats end to end, including the
 second turn of a tool call, an api key, and the errors that must stay errors.
 
-**`tests/live_api_tests.py` — 30 checks, on the box.** What only the weights
+**`tests/live_api_tests.py` — 37 checks, on the box.** What only the weights
 can show: the channel split on a real turn, determinism from a known cache
 state, the speculative tie property (§6f), `tool_choice` forcing a recipient
 the model did not want, guided JSON parsing, streamed == non-streamed,
-prefix reuse being both a speed-up and the same answer, both other protocols,
-an image changing the answer, and context overflow / `input_audio` /
-empty-messages returning 400.
+prefix reuse being both a speed-up and the same answer, hard no-thinking over
+Chat Completions and Anthropic Messages, both other protocols, an image changing
+the answer, and context overflow / `input_audio` / empty-messages returning 400.
 
 ---
 

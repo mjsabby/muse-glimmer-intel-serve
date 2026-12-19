@@ -31,12 +31,12 @@ def main() -> None:
     ap.add_argument("--assistant", default=None)
     ap.add_argument("--gpus", type=int, default=2)
     ap.add_argument("--max-seq", type=int, default=16384)
-    ap.add_argument("--chunk", type=int, default=512)
+    ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--q8", action="store_true")
     ap.add_argument("--q8-assistant", action="store_true")
     ap.add_argument("--vision", choices=["gpu", "cpu", "off"], default="off")
     ap.add_argument("--system", default=None)
-    ap.add_argument("--reasoning", choices=list(chatlib.REASONING_LEVELS), default="high")
+    ap.add_argument("--reasoning", choices=list(chatlib.REASONING_LEVELS))
     ap.add_argument("--temperature", type=float, default=0.0)
     ap.add_argument("--top-k", type=int, default=64)
     ap.add_argument("--top-p", type=float, default=0.95)
@@ -48,6 +48,7 @@ def main() -> None:
     a = ap.parse_args()
 
     tok = chatlib.load_tokenizer(a.model)
+    a.reasoning = a.reasoning or chatlib.default_reasoning(tok)
     rt = ResponseTemplate.load(a.model)
     eos = chatlib.eos_ids(tok, a.model)
     place = {"gpu": VISION_GPU, "cpu": VISION_CPU, "off": VISION_OFF}[a.vision]

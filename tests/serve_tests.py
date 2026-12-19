@@ -129,10 +129,14 @@ class TestRendering(unittest.TestCase):
         self.assertNotIn("<|start|>assistant to=", text)
 
     def test_reasoning_strength_is_always_emitted(self):
-        for level in ("low", "high", "xhigh"):
+        for level, strength in (("low", 8), ("medium", 32), ("high", 256), ("xhigh", 512)):
             text = chatlib.render(self.tok, [{"role": "user", "content": "Hi"}],
                                   reasoning=level)
-            self.assertIn(f"Reasoning strength: {level}.", text)
+            expected = strength if "reasoning_effort" in self.tok.chat_template else level
+            self.assertIn(f"Reasoning strength: {expected}.", text)
+        msgs = [{"role": "user", "content": "Hi"}]
+        self.assertEqual(chatlib.render(self.tok, msgs, reasoning=chatlib.default_reasoning(self.tok)),
+                         self.tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True))
 
     def test_system_message_keeps_its_own_reasoning_line(self):
         text = chatlib.render(
@@ -163,9 +167,23 @@ class TestRendering(unittest.TestCase):
                                               "parameters": {"type": "object",
                                                              "properties": {"q": {}}}}}])
         text = chatlib.render(self.tok, [{"role": "user", "content": "hi"}], tools=tools)
-        self.assertIn('# Valid recipients: "self", "web.*", "user".', text)
+        if "reasoning_effort" in self.tok.chat_template:
+            self.assertIn('"commentary", "[func_name] (e.g., web.search)", "user".', text)
+        else:
+            self.assertIn('# Valid recipients: "self", "web.*", "user".', text)
         # a property with no `type` is repaired rather than passed through
         self.assertIn('"q": {"type": "string"}', text)
+
+    def test_namespace_tool_names_match_forced_recipients(self):
+        if "defer_loading" not in self.tok.chat_template:
+            self.skipTest("no namespace tool definitions on this checkpoint")
+        tools = chatlib.sanitize_tools([{"type": "namespace", "name": "files", "tools": [
+            {"name": "read", "defer_loading": True}, {"name": "write"}]}])
+        text = chatlib.render(self.tok, [{"role": "user", "content": "hi"}], tools=tools)
+        self.assertIn('"name": "files.read"', text)
+        self.assertIn('"defer_loading": true', text)
+        self.assertEqual(recipients_for("required", tools, allow_reasoning=False),
+                         (["files.read", "files.write"], False))
 
     def test_eos_ids_exclude_eom(self):
         eos = chatlib.eos_ids(self.tok, MODEL)
@@ -211,6 +229,15 @@ class TestChannels(unittest.TestCase):
         got = self._run(" to=user<|message|>Hello.<|eot|>")
         self.assertEqual(got["content"], "Hello.")
         self.assertEqual(got["reasoning"], "")
+
+    def test_commentary_before_a_tool_is_visible_not_a_tool(self):
+        if '"commentary"' not in self.tok.chat_template:
+            self.skipTest("no commentary channel on this checkpoint")
+        got = self._run(' to=commentary<|message|>Looking that up.<|eom|>'
+                        '<|start|>assistant to=web.search<|message|>'
+                        '<atem:invoke name="web.search"></atem:invoke><|eot|>')
+        self.assertEqual(got["content"], "Looking that up.")
+        self.assertEqual([c["function"]["name"] for c in got["calls"]], ["web.search"])
 
     def test_tool_call(self):
         got = self._run(' to=web.search<|message|><atem:function_calls>\n'
@@ -276,13 +303,21 @@ class TestRecipientGrammar(unittest.TestCase):
         g2 = RecipientGrammar(self.tok, self.vocab, ["self", "user"], allow_self_once=False)
         self.assertFalse(self._spell(g2, " to=web.search<|message|>"))
 
+    def test_no_thinking_makes_self_an_illegal_recipient(self):
+        g = RecipientGrammar(self.tok, self.vocab, ["user"], allow_self_once=False)
+        self.assertFalse(self._spell(g, " to=self<|message|>"))
+        g2 = RecipientGrammar(self.tok, self.vocab, ["user"], allow_self_once=False)
+        self.assertTrue(self._spell(g2, " to=user<|message|>"))
+
     def test_self_is_available_once_then_withdrawn(self):
         """`required` must not let the turn reason forever instead of calling."""
         g = RecipientGrammar(self.tok, self.vocab, ["self", "t"], allow_self_once=True)
         self.assertTrue(self._spell(g, " to=self<|message|>"))
         g.accept(self.tok.convert_tokens_to_ids("<|eom|>"))
         g.accept(self.tok.convert_tokens_to_ids("<|start|>"))
-        self.assertFalse(self._spell(g, " to=self<|message|>"))
+        self.assertFalse(self._spell(g, "assistant to=self<|message|>"))
+        g.accept(self.tok.convert_tokens_to_ids("<|start|>"))
+        self.assertTrue(self._spell(g, "assistant to=t<|message|>"))
 
     def test_mask_is_none_inside_the_body(self):
         g = RecipientGrammar(self.tok, self.vocab, ["self", "user"])
@@ -296,6 +331,14 @@ class TestRecipientGrammar(unittest.TestCase):
         self.assertEqual(recipients_for("none", tools), (["self", "user"], False))
         self.assertEqual(recipients_for("required", tools), (["self", "a"], True))
         self.assertEqual(recipients_for({"function": {"name": "a"}}, tools), (["self", "a"], True))
+        self.assertEqual(recipients_for("auto", tools, allow_reasoning=False),
+                         (["user", "a"], False))
+        self.assertEqual(recipients_for("none", tools, allow_reasoning=False),
+                         (["user"], False))
+        self.assertEqual(recipients_for("required", tools, allow_reasoning=False),
+                         (["a"], False))
+        self.assertEqual(recipients_for({"function": {"name": "a"}}, tools,
+                                        allow_reasoning=False), (["a"], False))
         with self.assertRaises(ValueError):
             recipients_for({"function": {"name": "nope"}}, tools)
         with self.assertRaises(ValueError):
@@ -323,6 +366,15 @@ class TestGenerationLoop(unittest.TestCase):
         self.assertEqual(out["finish_reason"], "stop")
         self.assertEqual(out["usage"]["completion_tokens"], len(script))
 
+    def test_no_thinking_constraint_allows_a_direct_answer(self):
+        script = self._ids(" to=user<|message|>Answer only.<|eot|>")
+        p = self._greedy()
+        p.recipients = (["user"], False)
+        out = generate(FakeEngine(202048, script), self.tok, self.rt, [1], p,
+                       eos=self.eos)
+        self.assertEqual(out["content"], "Answer only.")
+        self.assertEqual(out["reasoning"], "")
+
     def test_max_tokens_is_length(self):
         script = self._ids(" to=user<|message|>" + "word " * 50 + "<|eot|>")
         eng = FakeEngine(202048, script)
@@ -347,7 +399,9 @@ class TestGenerationLoop(unittest.TestCase):
                            '<atem:parameter name="k">v</atem:parameter>\n</atem:invoke>\n'
                            '</atem:function_calls><|eot|>')
         eng = FakeEngine(202048, script)
-        out = generate(eng, self.tok, self.rt, [1], self._greedy(), eos=self.eos)
+        p = self._greedy()
+        p.recipients = (["x"], False)  # direct tool call with reasoning disabled
+        out = generate(eng, self.tok, self.rt, [1], p, eos=self.eos)
         self.assertEqual(out["finish_reason"], "tool_calls")
         self.assertEqual(out["tool_calls"][0]["function"]["name"], "x")
 
@@ -388,6 +442,29 @@ class TestSpeculativeAcceptance(unittest.TestCase):
         self.assertEqual(got["content"], plain["content"])
         self.assertEqual(got["spec"]["spec_accepted"], 0)
 
+    def test_short_cache_tail_does_not_verify_past_capacity(self):
+        eng = FakeEngine(202048, self.script, spec_block=16, proposals=[self.script[1:]])
+        eng.max_seq = 1 + len(self.script)
+        params = GenParams(max_tokens=len(self.script), sample=SampleParams(temperature=0))
+        out = generate(eng, self.tok, self.rt, [1], params,
+                       eos=self.eos)
+        self.assertEqual(out["content"], "The capital of France is Paris.")
+        self.assertIsNone(out["spec"])
+        self.assertLessEqual(eng.cache_len, eng.max_seq)
+
+    def test_rejected_rows_still_count_against_the_rewind_limit(self):
+        from unittest.mock import Mock
+        from serve.engine import Engine
+
+        eng = Engine.__new__(Engine)
+        eng.L, eng.h = Mock(), None
+        eng.L.muse_set_cache_len.return_value = 0
+        eng.window, eng.chunk = 8, 4
+        eng.reset()
+        eng._record_forward(np.arange(20), 20)
+        eng.rollback(17)  # 3 rejected rows still overwrote the ring
+        self.assertEqual(eng.reuse_prefix([*range(15), 42]), 0)
+
 
 class TestAtemParsing(unittest.TestCase):
     def setUp(self):
@@ -399,7 +476,9 @@ class TestAtemParsing(unittest.TestCase):
             '<atem:parameter name="text">line one\nline "two"\n</atem:parameter>\n'
             '</atem:invoke>', self.rt)
         args = json.loads(calls[0]["function"]["arguments"])
-        self.assertEqual(args["text"], 'line one\nline "two"')
+        strip = chatlib.load_json(MODEL, "tokenizer_config.json")["response_template"][
+            "fields"]["tool_calls"]["content_args"]["value_parser"]["args"].get("strip", True)
+        self.assertEqual(args["text"], 'line one\nline "two"' + ("" if strip else "\n"))
 
     def test_no_call_is_no_call(self):
         self.assertEqual(parse_atem_body("just prose", self.rt), [])
@@ -450,6 +529,24 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(m["content"], "Answer.")
         self.assertEqual(m["reasoning_content"], "thinking")
         self.assertEqual(r.json()["choices"][0]["finish_reason"], "stop")
+
+    def test_reasoning_none_and_server_flag_are_hard_off(self):
+        from serve.server import reasoning_policy
+
+        _, runner = self._client(" to=user<|message|>Answer.<|eot|>")
+        self.assertEqual(reasoning_policy({"reasoning_effort": "none"}, runner.defaults),
+                         ("low", False))
+        self.assertEqual(reasoning_policy({"reasoning_effort": "minimal"}, runner.defaults),
+                         ("low", True))
+        _, disabled = self._client(" to=user<|message|>Answer.<|eot|>", no_thinking=True)
+        self.assertEqual(reasoning_policy({"reasoning_effort": "xhigh"}, disabled.defaults),
+                         ("low", False))
+
+    def test_anthropic_disabled_maps_to_no_reasoning(self):
+        from serve.anthropic_api import to_openai_body
+
+        body = to_openai_body({"thinking": {"type": "disabled"}})
+        self.assertEqual(body["reasoning_effort"], "none")
 
     def test_chat_streaming(self):
         c, _ = self._client(" to=user<|message|>Hello world.<|eot|>")
@@ -560,6 +657,10 @@ class TestProtocols(unittest.TestCase):
         text = M.expand_placeholders(text, med, 4)
         want = med[0].tokens(4)
         self.assertEqual(text.count(M.VIDEO), want)
+        if chatlib.load_json(MODEL, "config.json")["vision_config"].get("video_compression_ratio") == 4:
+            self.assertEqual(want, 12)
+            self.assertIn("<|vid_start|>Time: 0.0s" + M.VIDEO * 6 +
+                          "<|vid_frame_separator|>Time: 1.0s" + M.VIDEO * 6 + "<|vid_end|>", text)
         ids = chatlib.encode(self.tok, text)
         self.assertEqual(sum(1 for t in ids if t == 200091), want,
                          "one video token id per merged vision token")

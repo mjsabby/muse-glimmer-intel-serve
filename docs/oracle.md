@@ -139,7 +139,10 @@ round — the same round `DFlashTokenCandidateGenerator` performs on its first
 call. It writes `out/run/draft/{logits.bin,hidden.bin,meta.json}`:
 `block_size - 1` rows of **bare** `lm_head` logits (no `output_multiplier`, no
 softcap — that is what the reference does), the drafter's post-norm hidden
-states for all `block_size` rows, and the argmax tokens.
+states for all `block_size` rows, and the proposed tokens. With the
+`Muse-Glimmer-1.5-30B` and `Muse-Glimmer-1.5-30B-assistant` pair, the latter
+come from the [DFlash-2 selector](../ARCHITECTURE.md#glimmer-15-dflash-2),
+not the independent argmax of each saved row.
 
 Both are dumped on purpose: the tokens are discrete argmax decisions, so a
 near-tie can flip between two correct implementations. A gate that compares only

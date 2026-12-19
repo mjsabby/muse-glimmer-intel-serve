@@ -9,6 +9,8 @@ is `5.15.0.dev0`) and `models/muse_glimmer_assistant/modeling_muse_glimmer_assis
 |---|---|
 | `meta-models/Muse-Glimmer-30B` | BF16 safetensors, 2 shards, 1436 tensors, 29.78 B params |
 | `meta-models/Muse-Glimmer-30B-assistant` | DFlash drafter, 1 file, 58 tensors |
+| `meta-models/Muse-Glimmer-1.5-30B` | BF16 safetensors, 12 shards, same 1436 tensors |
+| `meta-models/Muse-Glimmer-1.5-30B-assistant` | DFlash-2 drafter, 1 file, 81 tensors |
 | `meta-models/Muse-Glimmer-30B-GGUF` | official `muse-glimmer` / `clip` mmproj / `dflash` GGUFs (Q4_K tiers) |
 | `bartowski/Muse-Glimmer-30B-GGUF`, `unsloth/…` | community GGUF spread (IQ2…Q8_0) |
 
@@ -56,7 +58,7 @@ From the checkpoint `config.json`.
 | **final_logit_softcapping** | **20.0** |
 | attention_bias | false (no bias anywhere in the text stack) |
 | tie_word_embeddings | false |
-| max_position_embeddings | 131072 |
+| max_position_embeddings | 131072 (1.0), 1048576 (1.5) |
 | bos / eos / pad | 200000 / 200001 (+200008 `<\|eot\|>`) / 200018 |
 
 ### Vision (`vision_config`, `muse_glimmer_vision`) — PE-style ViT-G/14, ~1.8 B
@@ -364,10 +366,10 @@ having `t > 1` and the pixel-shuffle index carrying per-frame offsets.
 ## DFlash block drafter
 
 Not EAGLE, and not an in-checkpoint MTP layer: a **block-diffusion** drafter
-that proposes `block_size = 16` tokens per forward pass. Meta's own numbers
+that proposes 15 tokens per 16-row forward pass. Meta's own numbers
 (RTX 5090, K-Quant-17GB + quantized drafter) are 74.9 → 233.4 tok/s, 3.1×.
 
-Per drafting step:
+Per drafting step in 1.0:
 
 ```
 ctx  = concat over l ∈ {1,13,25,37,49} of target_hidden[l][accepted positions]   # [n, 33280]
@@ -409,6 +411,29 @@ The cache holds only the context k/v — the 16 block rows are appended and then
 evicted each step (`DFlashCache`). `target_layer_ids` are 0-based layer
 *outputs*; the GGUF spells the same thing 1-based as
 `dflash.target_layers = [2, 14, 26, 38, 50]`.
+
+### Glimmer 1.5: DFlash-2
+
+The assistant declares `architectures: ["DFlash2DraftModel"]`, not a generic
+Qwen3 language model despite its `model_type`. Read `block_size`, the mask,
+the same five tap IDs, convolution geometry and selector settings from
+`dflash_config`. The context projection is now `hidden_norm(fc(ctx))`.
+
+Each layer wraps both attention and the MLP in a two-tap dynamic depthwise
+convolution. One projection of the normalized sublayer input produces
+`[block, 2 sides, 2 taps, H/16 groups]` coefficients. Add each to the learned
+per-channel base kernel, then combine the current and previous rows, with a
+zero predecessor at the block boundary. Side 0 filters the input, side 1 the
+sublayer output **before** adding the residual. Context K/V do not pass
+through the block convolution.
+
+For each non-anchor row, take the top 16 bare head logits. Starting at the
+anchor, select the candidate `c` maximizing
+`logit[c] + dot(predecessor[prev] * hidden_projection(h), successor[c])`.
+This rank-256 correction makes each choice depend on the previous one.
+`draft/logits.bin` contains the uncorrected logits; `draft_tokens` records
+the selector path. The target still verifies it. See the
+[reference implementation](https://github.com/sgl-project/sglang/blob/a26effc9423dcee4bdf79bcda1b3936c2cdc8ff2/python/sglang/srt/models/dflash.py).
 
 ### The drafting loop — resolved
 
@@ -470,9 +495,11 @@ outside the table.
 A Harmony-style channel protocol. Header: `<|start|>{role}[ to={recipient}]<|message|>`,
 terminator `<|eom|>` (turn continues) or `<|eot|>` (turn ends).
 
-- **System block** is always synthesized when absent, and always carries
-  `Reasoning strength: {low|medium|high|xhigh}` (default `high`), the tool
-  definitions, and a `# Valid recipients: "self", "<ns>.*", "user".` line.
+- **System block** carries the reasoning setting, tool definitions and valid
+  recipients. 1.0 takes `reasoning_strength` (default `high`); 1.5 takes
+  `reasoning_effort` (default `xhigh`) and renders `8 / 32 / 256 / 512`.
+- **Commentary** in 1.5 is `to=commentary`: visible intermediate content,
+  not private reasoning or a tool named `commentary`.
 - **Reasoning** is `<|start|>assistant to=self<|message|>…<|eom|>`.
 - **Answer** is `<|start|>assistant to=user<|message|>…<|eot|>`.
 - **Tool call** is `<|start|>assistant to={tool name}<|message|>` followed by

@@ -190,6 +190,12 @@ def gate_channels(url: str) -> None:
           text_of(r).replace("\n", " ")[:60])
     check("<|" not in text_of(r) and "to=" not in text_of(r),
           "no protocol markers leak into content")
+    off = post(url, "/v1/chat/completions",
+               {"model": "m", "messages": msg("Reply with only the word ready."),
+                "max_tokens": 80, "temperature": 0, "reasoning_effort": "none"})
+    om = off["choices"][0]["message"]
+    check(not om.get("reasoning_content"), "reasoning_effort none emits no reasoning")
+    check(bool(text_of(off)), "reasoning_effort none still emits an answer", text_of(off)[:40])
 
 
 def gate_tools(url: str) -> None:
@@ -319,6 +325,8 @@ def gate_protocols(url: str) -> None:
               "temperature": 0, "thinking": {"type": "disabled"}})
     kinds = [b["type"] for b in a["content"]]
     check("text" in kinds, "anthropic /v1/messages", ",".join(kinds))
+    check("thinking" not in kinds, "anthropic thinking disabled emits no thinking",
+          ",".join(kinds))
     check(a["usage"]["output_tokens"] > 0, "anthropic usage is reported")
     r = post(url, "/v1/responses",
              {"model": "m", "input": "Say hello in Spanish.", "max_output_tokens": 400,

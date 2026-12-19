@@ -156,6 +156,7 @@ def main() -> int:
     b = Bench(eng, tok, filler)
 
     tier = "Q8_0" if a.q8 else "BF16"
+    model_name = Path(a.model).name
     rows = []
     label = f"{a.gpus}" + (f"x{a.shards}sh" if a.shards and a.shards != a.gpus else "")
     print(f"\n| model | tier | cards | test | t/s |")
@@ -166,7 +167,7 @@ def main() -> int:
             m, s = stats(xs)
             name = f"pp{n}" + (f" @ d{d}" if d else "")
             rows.append({"test": name, "tier": tier, "gpus": a.gpus, "mean": m, "stdev": s})
-            print(f"| Muse Glimmer 30B | {tier} | {label} | {name} | {m:.2f} ± {s:.2f} |")
+            print(f"| {model_name} | {tier} | {label} | {name} | {m:.2f} ± {s:.2f} |")
         for n in tg_sizes:
             fwd, srv, ms = [], [], []
             for _ in range(a.repeats):
@@ -179,13 +180,13 @@ def main() -> int:
             name = f"tg{n}" + (f" @ d{d}" if d else "")
             rows.append({"test": name, "tier": tier, "gpus": a.gpus, "mean": m, "stdev": s,
                          "served_mean": sm, "sample_ms": stats(ms)[0]})
-            print(f"| Muse Glimmer 30B | {tier} | {label} | {name} | {m:.2f} ± {s:.2f} "
+            print(f"| {model_name} | {tier} | {label} | {name} | {m:.2f} ± {s:.2f} "
                   f"|  _(served {sm:.2f}, sampler {stats(ms)[0]:.2f} ms/tok)_")
 
     if a.spec_prompt and eng.spec_block > 1:
         r = spec_row(eng, tok, rt, a.spec_prompt, a.spec_tokens)
         rows.append({"test": "spec", "tier": tier, "gpus": a.gpus, **r})
-        print(f"| Muse Glimmer 30B | {tier} | {label} | spec ({r['tokens']} tok) | "
+        print(f"| {model_name} | {tier} | {label} | spec ({r['tokens']} tok) | "
               f"{r['tok_s']:.2f} | _accept {r.get('spec_accept_rate', 0):.2f}_")
 
     free = eng.free_mem()
@@ -194,7 +195,8 @@ def main() -> int:
     if a.json:
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)
         Path(a.json).write_text(json.dumps(
-            {"model": a.model, "tier": tier, "gpus": a.gpus, "chunk": a.chunk,
+            {"model": a.model, "assistant": a.assistant, "q8_assistant": a.q8_assistant,
+             "tier": tier, "gpus": a.gpus, "chunk": a.chunk,
              "max_seq": max_seq, "flash_prefill": not a.no_flash_prefill,
              "flash_decode": not a.no_flash_decode, "rows": rows,
              "free_vram": free}, indent=1))
