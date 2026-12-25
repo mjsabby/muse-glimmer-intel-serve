@@ -188,6 +188,7 @@ class Runner:
             json_mode=rf.get("type") == "json_object",
             json_schema=schema,
             recipients=recipients,
+            lead=[] if allow_reasoning else chatlib.no_thought(self.tok),
             # Per-request escape hatch, not an OpenAI field: the parity gate
             # needs the same request answered with and without the drafter,
             # and "restart the server" is not a check anyone runs.
@@ -248,7 +249,7 @@ class Runner:
             self.stats["requests"] += 1
             trace = getattr(self.defaults, "trace_dir", None)
             if trace:
-                _trace(trace, {"prompt": text, "ids": ids, "body": body})
+                _trace(trace, {"prompt": text, "ids": ids, "lead": params.lead, "body": body})
             gen = Generation(self.eng, self.tok, self.rt, params,
                              pieces=self.pieces, eos=self.eos)
             for ev in gen.run(ids):
@@ -278,7 +279,7 @@ class Runner:
         yield from self._exclusive(run)
 
     def _check_length(self, ids: list[int], params: GenParams) -> None:
-        if len(ids) + params.max_tokens > self.eng.max_seq:
+        if len(ids) + len(params.lead) + params.max_tokens > self.eng.max_seq:
             raise ApiError(
                 f"prompt is {len(ids)} tokens and max_tokens is {params.max_tokens}, "
                 f"over this server's --max-seq {self.eng.max_seq}", status=400,
@@ -300,8 +301,9 @@ def reasoning_policy(body: dict, defaults) -> tuple[str, bool]:
     The checkpoint template only accepts four strengths and always emits its
     line, so an off request still renders as `low`. The actual hard guarantee is
     the recipient grammar: with the boolean false, generation cannot address a
-    channel to `self` at all. The server flag is authoritative; per-request
-    `none`/`off` provides the same behavior without it.
+    channel to `self` at all (chatlib.no_thought() makes up for what that does
+    to 1.5). The server flag is authoritative; per-request `none`/`off` provides
+    the same behavior without it.
     """
     r = body.get("reasoning_effort") or body.get("reasoning_strength")
     if not r and isinstance(body.get("chat_template_kwargs"), dict):

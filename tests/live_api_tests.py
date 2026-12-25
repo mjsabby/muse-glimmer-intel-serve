@@ -198,6 +198,14 @@ def gate_channels(url: str) -> None:
     om = off["choices"][0]["message"]
     check(not om.get("reasoning_content"), "reasoning_effort none emits no reasoning")
     check(bool(text_of(off)), "reasoning_effort none still emits an answer", text_of(off)[:40])
+    # Kept from the reasoning channel and nothing more, 1.5 answers this with the
+    # question itself, or with "We need respond. ...".
+    ask = "Tell me a very long story about your longest voyage."
+    off = text_of(post(url, "/v1/chat/completions",
+                       {"model": "m", "messages": msg(ask), "max_tokens": 60, "temperature": 0,
+                        "reasoning_effort": "none"}))
+    check(ask not in off and "respond" not in off, "and does not think in it",
+          off.replace("\n", " ")[:60])
 
 
 def gate_tools(url: str) -> None:

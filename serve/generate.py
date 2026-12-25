@@ -37,6 +37,9 @@ class GenParams:
     json_schema: dict | None = None
     # (recipients, allow_self_once) from recipient.recipients_for(), or None.
     recipients: tuple[list[str], bool] | None = None
+    # Tokens the turn starts with, as if the model had written them. They go
+    # after the prompt, not in it: the next turn's prompt will not have them.
+    lead: list[int] = field(default_factory=list)
     speculative: bool = True
     echo_prompt_logprobs: bool = False
 
@@ -108,6 +111,8 @@ class Generation:
         # far it is, and can stop it by dropping the generator.
         for done in eng.prefill(ids[reuse:]):
             yield {"type": "progress", "done": reuse + done, "total": len(ids)}
+        if p.lead:
+            eng.forward(p.lead)
         logits = eng.logits
         t_prefill = time.perf_counter() - t0
 

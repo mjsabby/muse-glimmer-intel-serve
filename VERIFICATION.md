@@ -688,7 +688,7 @@ not how fast it is.
 
 Two suites, split by what they can prove without the weights.
 
-**`tests/serve_tests.py` — 59 checks, no GPU.** The engine is faked by a
+**`tests/serve_tests.py` — 60 checks, no GPU.** The engine is faked by a
 deterministic target *addressed by cache position*: the distribution after a
 cache of length L is a point mass on `script[L - prompt_len]`. That detail is
 the test. A fake that advanced a cursor per call passes the speculative accept
@@ -702,7 +702,8 @@ eos id; the ATEM channel machine (reasoning never leaks into content, tool
 calls whole, truncated turns still emit); the recipient grammar (a forced tool
 name is the only legal recipient, `none` leaves no tool addressable, `self` is
 withdrawn after one use, hard no-thinking makes `self` illegal while direct
-answers and tools remain legal, the mask is `None` inside the body); greedy
+answers and tools remain legal and, on 1.5, starts the turn from an empty closed
+thought, the mask is `None` inside the body); greedy
 speculative output identical to greedy plain on the fake; raw `/v1/completions`
 using the prompt verbatim; and all three wire formats end to end, including the
 second turn of a tool call, an api key, and the errors that must stay errors, also
@@ -711,14 +712,15 @@ sliding ring and refuses to read a row that is gone. Long prompts must keep a
 stream alive on all three protocols, end when nobody listens any more, and leave
 `/health` answering.
 
-**`tests/live_api_tests.py` — 39 checks, on the box.** What only the weights
+**`tests/live_api_tests.py` — 40 checks, on the box.** What only the weights
 can show: the channel split on a real turn, determinism from a known cache
 state, the speculative tie property (§6f), `tool_choice` forcing a recipient
 the model did not want, guided JSON parsing, streamed == non-streamed,
 prefix reuse being both a speed-up and the same answer, a turn after an answer
 longer than the sliding rings resuming at the end of the previous prompt, a client
 that hangs up ending its prompt, hard no-thinking over
-Chat Completions and Anthropic Messages, both other protocols, an image changing
+Chat Completions and Anthropic Messages and no thinking in the answer instead, both
+other protocols, an image changing
 the answer, and context overflow / `input_audio` / empty-messages returning 400.
 
 ---

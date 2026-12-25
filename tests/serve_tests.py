@@ -679,6 +679,32 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(reasoning_policy({"reasoning_effort": "xhigh"}, disabled.defaults),
                          ("low", False))
 
+    def test_no_reasoning_starts_from_an_empty_closed_thought(self):
+        """On 1.5; 1.0 does better without. After the prompt and not in it, or no
+        later turn could resume there."""
+        answer = " to=user<|message|>Answer.<|eot|>"
+        empty = " to=self<|message|><|eom|><|start|>assistant"
+        if "reasoning_effort" not in self.tok.chat_template:
+            empty = ""
+        prompts = []
+        for effort, opening in (("low", ""), ("none", empty)):
+            c, runner = self._client(opening + answer)
+            fed, forward = [], runner.eng.forward
+            runner.eng.forward = lambda ids, *a: (fed.append(list(ids)), forward(ids, *a))[1]
+            ask = {"model": MODEL, "messages": [{"role": "user", "content": "hi"}],
+                   "reasoning_effort": effort}
+            r = c.post("/v1/chat/completions", json=ask)
+            self.assertEqual(r.json()["choices"][0]["message"]["content"], "Answer.")
+            prompt, then = fed[:2]
+            prompts.append(prompt)
+            self.assertEqual(self.tok.decode(then), opening or " to")
+            # It takes room in the context, which a request can run out of.
+            left = runner.eng.max_seq - len(prompt) - (len(then) if opening else 0)
+            for n, status in ((left, 200), (left + 1, 400)):
+                r = c.post("/v1/chat/completions", json={**ask, "max_tokens": n})
+                self.assertEqual(r.status_code, status)
+        self.assertEqual(*prompts)
+
     def test_anthropic_disabled_maps_to_no_reasoning(self):
         from serve.anthropic_api import to_openai_body
 

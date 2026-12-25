@@ -144,6 +144,22 @@ grammar admits `user` plus every declared tool; under `none` it admits only
 therefore cannot spend or return reasoning tokens, while tool policy remains a
 hard guarantee.
 
+On 1.5 the mask is half a switch. No checkpoint has a level for "off", and 1.5,
+when it is only kept from its reasoning channel, reasons in the answer: it repeats
+the question, or opens with "We need respond. Probably ...". So there the turn also
+starts from a thought that is empty and already closed
+(`<|start|>assistant to=self<|message|><|eom|>`), the way llama.cpp opens an answer
+it continues. Replies that repeated the prompt, thought aloud or came in two parts,
+of 36 to the same chat prompts:
+
+| | mask alone | with the closed thought | `low` instead |
+|---|---:|---:|---:|
+| 1.5 | 10 | **0** | 0, after ~50 tokens of reasoning |
+| 1.0 | **0** | 1 | |
+
+1.0 keeps the mask alone. The closed thought goes after the prompt rather than in
+it, so the next turn still resumes from the end of this one's prompt.
+
 This is a better deal than the sibling engines get. With a `<|tool_call>`-opener
 FSM you can force the model to *start* a call and then watch it invent a name
 that was never declared (gemma4 documents exactly that failure). Here the name

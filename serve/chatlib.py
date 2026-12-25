@@ -43,6 +43,17 @@ def default_reasoning(tokenizer) -> str:
     return "xhigh" if _uses_effort(tokenizer) else DEFAULT_REASONING
 
 
+def no_thought(tokenizer) -> list[int]:
+    """What a turn without reasoning starts with, after the generation prompt.
+
+    No checkpoint has a level for "off". Kept from opening a `to=self` channel,
+    1.0 just answers, but 1.5 does its thinking in the answer. Unless it finds
+    a thought there already: an empty one, and closed."""
+    if not _uses_effort(tokenizer):
+        return []
+    return encode(tokenizer, f" to=self{MESSAGE}{EOM}{START}assistant")
+
+
 def resolve_dir(model: str) -> str:
     """Repo id or directory -> a snapshot directory holding config.json."""
     p = Path(model)

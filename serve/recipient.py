@@ -25,7 +25,8 @@ address, so `required` can be a hard guarantee.
 When reasoning is disabled, `self` is removed from every one of those sets.
 `auto` then becomes {user} + every declared tool rather than unconstrained.
 That is the hard no-thinking switch: the model cannot open a reasoning channel,
-but direct answers and the caller's tool policy continue to work normally.
+but direct answers and the caller's tool policy continue to work normally. 1.5
+needs `chatlib.no_thought()` as well, or it does its thinking in the answer.
 
 Matching is byte-level against the vocabulary's piece strings, so every BPE
 split of a legal recipient is admissible; assuming one canonical tokenization
