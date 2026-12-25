@@ -108,7 +108,7 @@ on all three chat protocols, ATEM tool calling with grammar-forced recipients,
 guided `json_object` / `json_schema`, image and video input, `Reasoning
 strength` control, prefix reuse across turns, cancellation, auth, CORS,
 `/metrics` and request tracing. `./run.sh` starts the 1.5 pair on port 8080
-with `--no-thinking`. For 1.0 use the original repo IDs above, without `1.5-`
+with `--reasoning low`. For 1.0 use the original repo IDs above, without `1.5-`
 in **both** names.
 
 The context is the model's whole **1,048,576 tokens**, for the BF16 target with its

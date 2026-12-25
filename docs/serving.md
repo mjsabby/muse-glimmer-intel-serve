@@ -158,7 +158,13 @@ of 36 to the same chat prompts:
 | 1.0 | **0** | 1 | |
 
 1.0 keeps the mask alone. The closed thought goes after the prompt rather than in
-it, so the next turn still resumes from the end of this one's prompt.
+it, so the next turn still resumes from the end of this one's prompt. In 8-turn
+role-play chats on 1.5, 72 replies each way, neither off nor `low` had a faulty one,
+though the history had none of the earlier reasoning in it.
+
+Off costs something in writing, though. The same 20 turns of role-play got 191 words
+a reply at `low` and 76 with reasoning off, two of them a single word. That is why
+`./run.sh` asks for `low`.
 
 This is a better deal than the sibling engines get. With a `<|tool_call>`-opener
 FSM you can force the model to *start* a call and then watch it invent a name

@@ -17,4 +17,4 @@ exec .venv/bin/python -m serve.server \
     --kv-resident auto \
     --vision cpu \
     --port 8080 \
-    --no-thinking
+    --reasoning low
