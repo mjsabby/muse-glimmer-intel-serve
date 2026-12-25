@@ -3,6 +3,7 @@
 One loop serves every protocol. It yields dicts because three different wire
 formats consume it and none of them wants the others' objects:
 
+    {"type": "progress",   "done": int, "total": int}      prompt tokens
     {"type": "reasoning",  "text": str}
     {"type": "content",    "text": str}
     {"type": "tool_calls", "calls": [...]}
@@ -103,7 +104,11 @@ class Generation:
         eng, p = self.eng, self.p
         t0 = time.perf_counter()
         reuse = eng.reuse_prefix(ids)
-        logits = eng.forward(ids[reuse:])
+        # A long prompt is minutes of work. Between chunks the caller hears how
+        # far it is, and can stop it by dropping the generator.
+        for done in eng.prefill(ids[reuse:]):
+            yield {"type": "progress", "done": reuse + done, "total": len(ids)}
+        logits = eng.logits
         t_prefill = time.perf_counter() - t0
 
         n_prompt = len(ids)

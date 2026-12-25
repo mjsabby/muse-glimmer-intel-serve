@@ -1,14 +1,19 @@
 """Long-context retrieval: does the model still find one sentence at depth?
 
     .venv/bin/python tools/longctx.py --url http://127.0.0.1:8123 \
-        --lengths 4096,16384,65536 --depths 0.05,0.5,0.95
+        --lengths 4096,65536,1040000 --depths 0.05,0.5,0.95
 
 Everything else in this repo measures long context as *speed* — it prefills, it
 decodes, the footprint holds. None of that says the answer is still in there.
 This asks: a distinctive sentence is placed at a known fraction of the way
 through a haystack, and the model is asked for it back.
 
-The needle is randomized per run (a word and a number drawn at call time), so
+All the needles of one length go into one haystack, and one question is asked
+about each. The first pays for the prompt; the others find it in the cache,
+which at 1M tokens is the difference between seconds and a quarter of an hour,
+and is worth testing in itself. Each needle is also a decoy for the others.
+
+The needles are randomized per run (a word and a number drawn at call time), so
 a pass cannot come from the checkpoint having memorized the prompt, and the
 question names the needle's subject without quoting its content.
 """
@@ -25,6 +30,9 @@ PASS, FAIL = "\033[32mPASS\033[0m", "\033[31mFAIL\033[0m"
 
 WORDS = ["cinnabar", "harbourmaster", "quicklime", "windlass", "saltpetre",
          "pergola", "kingfisher", "millrace", "thimble", "cartwright"]
+
+RIVERS = ["Douro", "Tagus", "Ebro", "Minho", "Guadiana", "Mondego", "Sado", "Lima",
+          "Cavado", "Vouga", "Zezere", "Arade"]
 
 # Deliberately dull, deliberately repetitive, and numbered so that no two
 # paragraphs are identical: identical filler would let a model answer from the
@@ -54,14 +62,12 @@ def count_tokens(url: str, text: str, timeout: float = 600) -> int:
         return int(json.loads(r.read())["input_tokens"])
 
 
-def haystack(n_para: int, needle: str, depth: float) -> str:
-    at = max(0, min(n_para - 1, int(round(depth * (n_para - 1)))))
-    out = []
-    for i in range(n_para):
-        if i == at:
-            out.append(needle + "\n\n")
-        out.append(FILLER.format(i=i + 1))
-    return "".join(out)
+def haystack(n_para: int, needles: list[tuple[float, str]]) -> str:
+    at: dict[int, list[str]] = {}
+    for depth, text in needles:
+        at.setdefault(max(0, min(n_para - 1, round(depth * (n_para - 1)))), []).append(text)
+    return "".join("".join(t + "\n\n" for t in at.get(i, ())) + FILLER.format(i=i + 1)
+                   for i in range(n_para))
 
 
 def main() -> int:
@@ -79,6 +85,8 @@ def main() -> int:
     rng = random.Random(a.seed)
     lengths = [int(x) for x in a.lengths.split(",") if x.strip()]
     depths = [float(x) for x in a.depths.split(",") if x.strip()]
+    if len(depths) > len(RIVERS):
+        ap.error(f"at most {len(RIVERS)} depths")
 
     # Calibrate paragraphs -> tokens by DIFFERENCE: counting one paragraph
     # includes the chat template's own ~50 tokens, which would shrink every
@@ -90,15 +98,19 @@ def main() -> int:
 
     rc, rows = 0, []
     for n_tok in lengths:
+        needles = [(depth, river, rng.choice(WORDS), rng.randrange(1000, 9999))
+                   for depth, river in zip(depths, rng.sample(RIVERS, len(depths)))]
+        notes = [(depth, f"NOTE FROM THE HARBOUR OFFICE: the clearance code for the {river} "
+                         f"archive is {word}-{number}. Do not record it in the ledger.")
+                 for depth, river, word, number in needles]
         n_para = max(4, n_tok // per_para)
-        for depth in depths:
-            word = rng.choice(WORDS)
-            number = rng.randrange(1000, 9999)
-            needle = (f"NOTE FROM THE HARBOUR OFFICE: the clearance code for the Douro "
-                      f"archive is {word}-{number}. Do not record it in the ledger.")
-            body = haystack(n_para, needle, depth)
+        body = haystack(n_para, notes)
+        # Paragraph numbers grow longer, so count what came out and correct.
+        n_para = max(4, int(n_para * n_tok / count_tokens(a.url, body)))
+        body = haystack(n_para, notes)
+        for depth, river, word, number in needles:
             prompt = (body + "\n\nUsing only the text above, what is the clearance code "
-                      "for the Douro archive? Answer with the code alone.")
+                      f"for the {river} archive? Answer with the code alone.")
             t0 = time.perf_counter()
             r = post(a.url, {"model": "m", "temperature": 0, "max_tokens": 256,
                              "reasoning_effort": "low",
@@ -113,9 +125,11 @@ def main() -> int:
             ok = word in got and str(number) in got
             rc |= 0 if ok else 1
             rows.append({"tokens": u["prompt_tokens"], "depth": depth, "found": ok,
-                         "seconds": round(dt, 2), "answer": got.strip()[:60]})
-            print(f"  {PASS if ok else FAIL} {u['prompt_tokens']:>6} tokens, needle at "
-                  f"{depth:>4.0%}  ({dt:5.1f} s)  -> {got.strip()[:48]!r}")
+                         "seconds": round(dt, 2), "reused": u["prefill_reused"],
+                         "prefill_s": u["prefill_s"], "answer": got.strip()[:60]})
+            print(f"  {PASS if ok else FAIL} {u['prompt_tokens']:>7} tokens, needle at "
+                  f"{depth:>4.0%}  ({dt:6.1f} s, {u['prefill_reused']} tokens reused)  "
+                  f"-> {got.strip()[:48]!r}", flush=True)
     if a.json:
         from pathlib import Path
         Path(a.json).parent.mkdir(parents=True, exist_ok=True)

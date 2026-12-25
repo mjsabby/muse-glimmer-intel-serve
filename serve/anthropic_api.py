@@ -11,7 +11,7 @@ import json
 import uuid
 
 from fastapi import Header, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from serve import chatlib
 
@@ -165,7 +165,9 @@ def _ev(kind: str, payload: dict) -> str:
 def anthropic_sse(runner, messages, obody, model: str, anth: dict):
     """Anthropic's block-structured stream. Blocks open and close as the model
     switches channels, which is exactly what the parser reports."""
+    from serve.server import started
     ident = _rid()
+    events = started(runner.stream(messages, obody))
     yield _ev("message_start", {"type": "message_start", "message": {
         "id": ident, "type": "message", "role": "assistant", "model": model,
         "content": [], "stop_reason": None, "stop_sequence": None,
@@ -183,9 +185,11 @@ def anthropic_sse(runner, messages, obody, model: str, anth: dict):
             return out
         return ""
 
-    for ev in runner.stream(messages, obody):
+    for ev in events:
         t = ev["type"]
-        if t in ("content", "reasoning"):
+        if t == "progress":
+            yield _ev("ping", {"type": "ping"})
+        elif t in ("content", "reasoning"):
             kind = "text" if t == "content" else "thinking"
             if open_kind != kind:
                 pre = close()
@@ -228,8 +232,8 @@ def anthropic_sse(runner, messages, obody, model: str, anth: dict):
     yield _ev("message_stop", {"type": "message_stop"})
 
 
-def mount_anthropic(app, runner, auth, run_blocking) -> None:
-    from serve.server import ApiError, _collect
+def mount_anthropic(app, runner, auth, run_streamed, run_collected) -> None:
+    from serve.server import ApiError
 
     @app.post("/v1/messages")
     async def messages(request: Request, authorization: str | None = Header(None),
@@ -243,12 +247,9 @@ def mount_anthropic(app, runner, auth, run_blocking) -> None:
         obody["tools"] = to_openai_tools(anth)
         model = anth.get("model") or runner.model_id
         if anth.get("stream"):
-            async def sse():
-                async for piece in run_blocking(
-                        lambda: anthropic_sse(runner, msgs, obody, model, anth), request):
-                    yield piece
-            return StreamingResponse(sse(), media_type="text/event-stream")
-        out = _collect(runner.stream(msgs, obody))
+            return await run_streamed(lambda: anthropic_sse(runner, msgs, obody, model, anth),
+                                      request)
+        out = await run_collected(lambda: runner.stream(msgs, obody), request)
         return JSONResponse(to_anthropic_response(out, model))
 
     @app.post("/v1/messages/count_tokens")

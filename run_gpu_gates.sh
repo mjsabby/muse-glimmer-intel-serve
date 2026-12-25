@@ -7,12 +7,17 @@
 #   3. GEMM routes      oneDNN and the hand-written SYCL GEMM must agree
 #   4. decode == prefill  decoding N tokens must match prefilling the same seq
 #   5. determinism      reruns bit-identical
-#   6. flash tier      --flash-prefill is envelope-gated, never bitwise
-#   7. DFlash          drafted tokens == the f64 oracle's
-#   8. vision         tower features within the bf16 twin's own deviation
-#   9. spec decode    the loop's sequence == the f64 oracle's
-#  10. Q8_0 tier      argmax/top-k vs the f64 oracle (a separate accuracy tier)
-#  10. tensor parallel  --shards N fixes the arithmetic, --gpus M only places it,
+#   6. flash tier      --flash-prefill / --flash-decode: the kernel against a
+#                      float64 softmax, then whole models against the oracle.
+#                      Envelope-gated, never bitwise
+#   7. KV in system RAM  --kv-resident moves rows, not results: every placement
+#                      must match all-VRAM bit for bit, and going back past the
+#                      sliding rings must match never having gone on
+#   8. DFlash          drafted tokens == the f64 oracle's
+#   9. vision         tower features within the bf16 twin's own deviation
+#  10. spec decode    the loop's sequence == the f64 oracle's
+#  11. Q8_0 tier      argmax/top-k vs the f64 oracle (a separate accuracy tier)
+#  12. tensor parallel  --shards N fixes the arithmetic, --gpus M only places it,
 #                       so 1 card and 2 cards must agree bitwise (Phase 8 exit gate)
 #
 # Usage: ./run_gpu_gates.sh [tiny-dir]
@@ -25,6 +30,7 @@ CPU=build/muse-oracle
 OUT=out/gpu_gate
 IDS="1,5,7,11,13,17,19,23,29,31,37,41,43,47,53,59"
 MODEL="$TINY/tiny_text"
+WIDE="$TINY/tiny_wide" # the 30B's attention shape, which flash attention needs
 
 if [[ ! -x "$GPU" ]]; then
     echo "build the GPU engine first:" >&2
@@ -33,6 +39,7 @@ if [[ ! -x "$GPU" ]]; then
     exit 1
 fi
 [[ -x "$CPU" ]] || { echo "build the CPU referee first: ./build.sh --cpu-only" >&2; exit 1; }
+[[ -d "$WIDE" ]] || { echo "make the tiny models first: .venv/bin/python py/make_tiny.py --out $TINY" >&2; exit 1; }
 
 rc=0
 pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; }
@@ -130,53 +137,121 @@ else
     echo "  (only one card visible: cross-card gates skipped)"
 fi
 
-echo "== --flash-prefill tier (matrix-engine attention, LOOSER contract) =="
-# This tier takes the softmax max/sum over a TILE of keys rather than folding
-# keys in one at a time, because that is the only shape a matrix engine can
-# compute. It is a different summation schedule for the same function, so it
-# is gated on the logit ENVELOPE — asserting bitwise equality here would be
-# asserting something no fused kernel can meet, which is the trap the eager/
-# flash twin split in run_tiny.sh exists to avoid.
-$GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fl" --max-seq 256 --shards 2 --gpus 1 \
-    --chunk 16 --flash-prefill >/dev/null 2>&1
-envelope() { # name, dirA, dirB, max-abs budget
-    .venv/bin/python - "$2" "$3" "$4" "$1" <<'PY'
-import json, subprocess, sys
-a, b, budget, name = sys.argv[1:5]
-out = subprocess.run([".venv/bin/python", "py/diff_logits.py", a, b, "--topk", "20"],
-                     capture_output=True, text=True).stdout
-line = [l for l in out.splitlines() if l.startswith("SUMMARY")]
-if not line:
-    print("  \033[31mFAIL\033[0m %s (diff_logits produced no summary)" % name); sys.exit(1)
-d = json.loads(line[0][len("SUMMARY "):])
-ok = d["argmax_eq"] == d["T"] and d["topk_overlap"] >= 0.85 and d["max_abs"] <= float(budget)
-print("  %s %s (max abs %.3e, argmax %d/%d, top-20 %.0f%%)" %
-      ("\033[32mPASS\033[0m" if ok else "\033[31mFAIL\033[0m", name,
-       d["max_abs"], d["argmax_eq"], d["T"], 100 * d["topk_overlap"]))
-sys.exit(0 if ok else 1)
-PY
-}
-# top-k overlap is a weak signal on the tiny model (random init, so the
-# logits are near-uniform and the tail order is noise); argmax equality and
-# the absolute budget are what carry this gate.
-envelope "flash tier inside the envelope of the twin" "$OUT/fl" "$OUT/twin" 0.5 || rc=1
+echo "== flash attention (one matrix-engine kernel for prefill, verify and decode) =="
+# It takes the softmax 16 keys at a time, and cuts a narrow block's keys into
+# slices that run side by side, because that is what the hardware can do fast.
+# Same function, different summation schedule, so asserting bitwise equality
+# with the twin would be asserting something no such kernel can meet, which is
+# the trap the eager/flash twin split in run_tiny.sh exists to avoid.
+#
+# The kernel on its own first, where an error has nowhere to hide: random data
+# against a float64 softmax, over windows, wrapped rings and every block width.
+if T=$(build-gpu/flash-attention-test 2>&1); then pass "kernel vs float64 ($T)"; else
+    fail "kernel vs float64"
+    sed 's/^/      /' <<<"$T"
+fi
 
-# the tiers must actually DIFFER: if they did not, the looser contract would
-# be buying nothing and something is not being exercised
-if cmp -s "$OUT/fl/logits.bin" "$OUT/g16_tp/logits.bin"; then
+# Then whole models. The bar is the exact tier's own distance from the f64
+# oracle: flash may not be meaningfully further away than that.
+wide() { # outdir, extra args...
+    local o="$1"; shift
+    $GPU --model "$WIDE" --out "$o" "$@" >"$o.log" 2>&1 ||
+        { fail "$(basename "$o"): $(tail -1 "$o.log")"; return 1; }
+}
+FLASH="--flash-prefill --flash-decode"
+PROMPT=$(.venv/bin/python -c "
+import random; random.seed(3)
+print(','.join(str(random.randrange(4, 500)) for _ in range(6001)))")
+prompt() { cut -d, -f"1-$1" <<<"$PROMPT"; } # its first $1 tokens
+P1500=$(prompt 1500)
+wide "$OUT/w_exact" --ids "$P1500" --max-seq 2048 --chunk 512 --shards 2 --gpus 1 --decode 8
+wide "$OUT/w_flash" --ids "$P1500" --max-seq 2048 --chunk 512 --shards 2 --gpus 1 --decode 8 $FLASH
+wide "$OUT/w_flash1" --ids "$P1500" --max-seq 2048 --chunk 512 --shards 1 --gpus 1 --decode 8 $FLASH
+.venv/bin/python - "$CPU" "$WIDE" "$OUT" "$P1500" <<'PY' || rc=1
+import json, subprocess, sys
+import numpy as np
+cpu, model, out, prompt = sys.argv[1:5]
+bad = 0
+def distance(run):
+    """max |logits - f64| after decoding, over the same tokens the run saw"""
+    gen = json.load(open(f"{out}/{run}/meta.json"))["generated"]
+    ids = prompt + "," + ",".join(map(str, gen))
+    subprocess.run([cpu, "--model", model, "--ids", ids, "--out", f"{out}/w_f64", "--chunk", "2048"],
+                   check=True, capture_output=True)
+    got = np.fromfile(f"{out}/{run}/logits.bin")
+    ref = np.fromfile(f"{out}/w_f64/logits.bin")[-got.size:]
+    return np.abs(got - ref).max(), got.argmax() == ref.argmax()
+exact, _ = distance("w_exact")
+for run, name in (("w_flash", "2 shards"), ("w_flash1", "1 shard")):
+    d, top = distance(run)
+    ok = d <= 1.5 * exact and top
+    bad |= not ok
+    print("  %s flash vs f64 after 1500 + 8 tokens, %s (max %.2e, the exact tier's own %.2e)" %
+          ("\033[32mPASS\033[0m" if ok else "\033[31mFAIL\033[0m", name, d, exact))
+sys.exit(bad)
+PY
+# the tiers must actually DIFFER: if they did not, nothing above ran the kernel
+if cmp -s "$OUT/w_flash/logits.bin" "$OUT/w_exact/logits.bin"; then
     fail "flash tier is bit-identical to the exact tier — the tier is not active"
 else
     pass "flash tier differs from the exact tier (distinct contracts)"
 fi
-
 # and it must still be deterministic and placement-independent
-$GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fl2" --max-seq 256 --shards 2 --gpus 1 \
-    --chunk 16 --flash-prefill >/dev/null 2>&1
-same "flash tier rerun bit-identical" "$OUT/fl" "$OUT/fl2"
+wide "$OUT/w_flash2" --ids "$P1500" --max-seq 2048 --chunk 512 --shards 2 --gpus 1 --decode 8 $FLASH
+same "flash tier rerun bit-identical" "$OUT/w_flash" "$OUT/w_flash2"
 if [[ "${ngpu:-0}" -ge 2 ]]; then
-    $GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fl3" --max-seq 256 --shards 2 --gpus 2 \
-        --chunk 16 --flash-prefill >/dev/null 2>&1
-    same "flash tier: 1 card == 2 cards" "$OUT/fl" "$OUT/fl3"
+    wide "$OUT/w_flash3" --ids "$P1500" --max-seq 2048 --chunk 512 --shards 2 --gpus 2 --decode 8 $FLASH
+    same "flash tier: 1 card == 2 cards" "$OUT/w_flash" "$OUT/w_flash3"
+fi
+
+echo "== KV in system RAM (placement may not change a bit) =="
+# Rows past --kv-resident live in pinned RAM and stream through a ring in VRAM.
+# The units and the ring are shrunk here so that a 6000-token prompt goes round
+# the ring many times per layer; the defaults would need 300K tokens to.
+#
+# Each case is one configuration run twice, all in VRAM and split. It ends in
+# plain decoding because that is what reads the whole cache back, including the
+# rows that prefill, verification and decode each sent to RAM by themselves.
+NG=$(( ngpu >= 2 ? 2 : 1 ))
+split() { # name, unit rows, ring units, --kv-resident, args...
+    local name="$1" unit="$2" ring="$3" where="$4"; shift 4
+    wide "$OUT/kv_vram" --max-seq 8000 $FLASH "$@" || return 0
+    MUSE_GPU_KV_UNIT="$unit" MUSE_GPU_KV_RING="$ring" \
+        wide "$OUT/kv_split" --max-seq 8000 $FLASH "$@" --kv-resident "$where" || return 0
+    local bytes
+    bytes=$(.venv/bin/python -c "import json;print(json.load(open('$OUT/kv_split/meta.json'))['kv_host_bytes'])")
+    if (( bytes == 0 )); then fail "$name: nothing went to system RAM"; return 0; fi
+    if ! diff -q <(grep -E '^(spec|generated)' "$OUT/kv_vram.log") \
+                 <(grep -E '^(spec|generated)' "$OUT/kv_split.log") >/dev/null; then
+        fail "$name: different tokens"; return 0
+    fi
+    same "$name" "$OUT/kv_vram" "$OUT/kv_split"
+}
+TP="--shards 2 --gpus $NG"
+split "prefill + decode, smallest ring (4 units)" 256 4 host --ids "$PROMPT" --chunk 2048 --decode 40 $TP
+split "prefill + decode, half of it resident" 512 7 2900 --ids "$PROMPT" --chunk 2048 --decode 40 $TP
+split "narrow chunks, unaligned with the units" 256 5 host --ids "$PROMPT" --chunk 300 --decode 5 $TP
+split "one shard, both KV heads" 256 5 host --ids "$PROMPT" --chunk 2048 --decode 20 --shards 1 --gpus 1
+split "speculation, then decode" 256 5 host --ids "$PROMPT" --chunk 2048 --draft-rounds 12 --decode 5 \
+    --assistant "$TINY/tiny_dflash" $TP
+split "speculation across the resident boundary" 256 40 3000 --ids "$(prompt 2990)" --chunk 2048 \
+    --draft-rounds 40 --decode 5 --assistant "$TINY/tiny_dflash" $TP
+# The exact tiers cannot read system RAM. They have to say so, not read zeros.
+if $GPU --model "$WIDE" --ids "$P1500" --max-seq 4096 --chunk 512 $TP --kv-resident 1024 \
+        --out "$OUT/kv_refuse" >"$OUT/kv_refuse.log" 2>&1; then
+    fail "exact attention accepted a cache it cannot read"
+elif grep -q "exact attention tiers cannot read" "$OUT/kv_refuse.log"; then
+    pass "the exact tiers refuse a split cache"
+else
+    fail "split cache on the exact tiers: $(tail -1 "$OUT/kv_refuse.log")"
+fi
+
+# The server's way back: when an answer has run past what the sliding rings
+# hold, the next turn starts from a copy of them instead of from nothing.
+if ! .venv/bin/python -m tests.rewind_test "$WIDE" "$TINY/tiny_dflash" --gpus "$NG" \
+        2>"$OUT/rewind.log" | sed "s/PASS/\x1b[32mPASS\x1b[0m/;s/FAIL/\x1b[31mFAIL\x1b[0m/"; then
+    rc=1
+    tail -3 "$OUT/rewind.log" | sed 's/^/      /'
 fi
 
 echo "== DFlash drafter =="
@@ -289,19 +364,6 @@ print("  %s video+text logits (argmax %d vs %d, top-%d %.0f%%)" %
 sys.exit(0 if (ok and ok2) else 1)
 PYV
 
-echo "== --flash-decode (split-K decode attention, LOOSER contract) =="
-# Same class as --flash-prefill: splitting the key range across work-groups
-# reorders the softmax rescalings, so it is envelope-gated, not bitwise. What
-# must hold is that it is a different SCHEDULE of the same function.
-$GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fd" --max-seq 256 --shards 2 --gpus 1 \
-    --chunk 16 --decode 8 --flash-decode >/dev/null 2>&1
-$GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fdx" --max-seq 256 --shards 2 --gpus 1 \
-    --chunk 16 --decode 8 >/dev/null 2>&1
-envelope "flash-decode inside the envelope of the exact path" "$OUT/fd" "$OUT/fdx" 0.5 || rc=1
-$GPU --model "$MODEL" --ids "$IDS" --out "$OUT/fd2" --max-seq 256 --shards 2 --gpus 1 \
-    --chunk 16 --decode 8 --flash-decode >/dev/null 2>&1
-same "flash-decode rerun bit-identical" "$OUT/fd" "$OUT/fd2"
-
 echo "== speculative decoding =="
 # The whole loop -- drafter, one-forward verification, HF's acceptance rule,
 # and the cache rollback after a partial accept -- against the f64 oracle's
@@ -372,9 +434,9 @@ echo "== preallocation and the seal =="
 # own, and the free-VRAM drift catches the libraries' (oneDNN builds a
 # primitive and a workspace per matmul shape out of its own allocator, which
 # our seal cannot see).
-if ZES_ENABLE_SYSMAN=1 $GPU --model "$MODEL" --ids "$IDS" --out "$OUT/sealprobe" \
-        --max-seq 256 --shards 1 --gpus 1 --chunk 64 --seal 2 --seal-probe \
-        --flash-prefill --flash-decode --assistant "$TINY/tiny_dflash" \
+if ZES_ENABLE_SYSMAN=1 MUSE_GPU_KV_UNIT=256 $GPU --model "$WIDE" --ids "$IDS" \
+        --out "$OUT/sealprobe" --max-seq 2048 --shards 1 --gpus 1 --chunk 64 --seal 2 \
+        --seal-probe $FLASH --kv-resident 512 --assistant "$TINY/tiny_dflash" \
         >/dev/null 2>"$OUT/sealprobe.log"; then
     pass "sealed engine: 15 prompt lengths, no post-seal alloc, no VRAM drift"
 else

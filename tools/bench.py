@@ -2,6 +2,8 @@
 
     .venv/bin/python tools/bench.py --gpus 2 -p 512,2048 -n 128 -r 3
     .venv/bin/python tools/bench.py --q8 -d 0,4096,16384 -n 64 --json out/bench.json
+    .venv/bin/python tools/bench.py --max-seq 1048576 --jump -d 65536,524288,1040000 \\
+        -p 2048 -n 16 --assistant meta-models/Muse-Glimmer-1.5-30B-assistant --q8-assistant
 
 Test names follow llama-bench's: `ppN` is prefilling N tokens into an empty
 cache, `tgN` is generating N tokens, and `-d D` runs either against a cache
@@ -17,6 +19,10 @@ Two deliberate differences from llama-bench, both stated rather than hidden:
   * A `spec` row measures the DFlash drafter on REAL text, because acceptance
     depends on what is being written. llama.cpp has no equivalent for this
     model, so that row has no counterpart — it is reported, not compared.
+
+With a drafter, each depth also gets a `round` row: one draft and one
+verification of its block, which is what a round of speculation costs there
+whatever the text is.
 """
 from __future__ import annotations
 
@@ -47,9 +53,10 @@ def stats(xs: list[float]) -> tuple[float, float]:
 
 
 class Bench:
-    def __init__(self, eng: Engine, tok, filler: list[int]):
+    def __init__(self, eng: Engine, tok, filler: list[int], jump: bool = False):
         self.eng = eng
         self.tok = tok
+        self.jump = jump
         # A real token stream rather than a repeated id: repeated ids are not
         # slower or faster here (nothing is content-dependent below the
         # sampler) but they make a wrong result harder to notice.
@@ -64,7 +71,14 @@ class Bench:
     def prime(self, depth: int) -> None:
         """Put `depth` tokens in the cache, untimed."""
         self.eng.reset()
-        if depth:
+        if not depth:
+            return
+        if self.jump:
+            # Zeros, as prewarm left them. Real rows cost 2-4% more: now and
+            # then a score moves attention's running maximum.
+            self.eng.rollback(depth - 1)
+            self.eng.forward(self.tokens(1))
+        else:
             self.eng.forward(self.tokens(depth))
 
     def pp(self, n: int, depth: int) -> float:
@@ -77,7 +91,7 @@ class Bench:
     def tg(self, n: int, depth: int) -> tuple[float, float, float]:
         """(tok/s excluding host sampling, tok/s including it, sample ms)."""
         self.prime(max(depth, 1))
-        logits = self.eng.forward(self.tokens(1)) if depth == 0 else self.eng._logits
+        logits = self.eng.forward(self.tokens(1)) if depth == 0 else self.eng.logits
         fwd = 0.0
         smp = 0.0
         tid = int(np.argmax(logits))
@@ -90,6 +104,17 @@ class Bench:
             fwd += t1 - t0
             smp += t2 - t1
         return n / fwd, n / (fwd + smp), 1e3 * smp / n
+
+    def round(self, depth: int) -> tuple[float, float]:
+        """(draft ms, verify ms) for one speculative round."""
+        self.prime(max(depth, 1))
+        block = self.tokens(self.eng.spec_block)
+        self.eng.draft(block[0])                # builds the drafter's window
+        t0 = time.perf_counter()
+        self.eng.draft(block[0])
+        t1 = time.perf_counter()
+        self.eng.forward_all(block)
+        return 1e3 * (t1 - t0), 1e3 * (time.perf_counter() - t1)
 
 
 def spec_row(eng, tok, rt, prompt: str, max_tokens: int) -> dict:
@@ -120,14 +145,17 @@ def main() -> int:
     ap.add_argument("--assistant", default=None)
     ap.add_argument("--gpus", type=int, default=2)
     ap.add_argument("--shards", type=int, default=0,
-                    help="tensor-parallel shards (default: one per card). --gpus 1 --shards 2 "
-                         "puts both shards on one card, which is what --flash-prefill needs "
-                         "when there is only one: with 32 q heads over 2 KV heads, a single "
-                         "shard spans both GQA groups and the tier refuses")
+                    help="tensor-parallel shards (default: one per card)")
     ap.add_argument("--q8", action="store_true")
     ap.add_argument("--q8-assistant", action="store_true")
     ap.add_argument("--chunk", type=int, default=2048)
     ap.add_argument("--max-seq", type=int, default=None)
+    ap.add_argument("--kv-resident", default="auto",
+                    help="auto, vram, host or a position count, as for the server")
+    ap.add_argument("--jump", action="store_true",
+                    help="reach -d depths by setting the cache length instead of prefilling "
+                         "them, which at 1M takes a quarter of an hour each. Flatters the "
+                         "result by 2-4%%")
     ap.add_argument("--no-flash-prefill", action="store_true")
     ap.add_argument("--no-flash-decode", action="store_true")
     ap.add_argument("-p", "--prompt-sizes", default="512,2048")
@@ -151,9 +179,10 @@ def main() -> int:
                  max_seq=max_seq,
                  chunk=a.chunk, q8=a.q8, q8_assistant=a.q8_assistant,
                  flash_prefill=not a.no_flash_prefill,
-                 flash_decode=not a.no_flash_decode, vision=VISION_OFF, verbose=True)
+                 flash_decode=not a.no_flash_decode, vision=VISION_OFF, verbose=True,
+                 kv_resident=a.kv_resident)
     filler = chatlib.encode(tok, "The quick brown fox jumps over the lazy dog. " * 8)
-    b = Bench(eng, tok, filler)
+    b = Bench(eng, tok, filler, a.jump)
 
     tier = "Q8_0" if a.q8 else "BF16"
     model_name = Path(a.model).name
@@ -183,6 +212,14 @@ def main() -> int:
             print(f"| {model_name} | {tier} | {label} | {name} | {m:.2f} ± {s:.2f} "
                   f"|  _(served {sm:.2f}, sampler {stats(ms)[0]:.2f} ms/tok)_")
 
+        if eng.spec_block > 1 and d + eng.spec_block < max_seq:
+            both = [b.round(d) for _ in range(a.repeats)]
+            draft, verify = (statistics.median(x) for x in zip(*both))
+            name = "round" + (f" @ d{d}" if d else "")
+            rows.append({"test": name, "tier": tier, "gpus": a.gpus, "draft_ms": draft,
+                         "verify_ms": verify})
+            print(f"| {model_name} | {tier} | {label} | {name} | {draft:.1f} + {verify:.1f} ms |")
+
     if a.spec_prompt and eng.spec_block > 1:
         r = spec_row(eng, tok, rt, a.spec_prompt, a.spec_tokens)
         rows.append({"test": "spec", "tier": tier, "gpus": a.gpus, **r})
@@ -197,7 +234,8 @@ def main() -> int:
         Path(a.json).write_text(json.dumps(
             {"model": a.model, "assistant": a.assistant, "q8_assistant": a.q8_assistant,
              "tier": tier, "gpus": a.gpus, "chunk": a.chunk,
-             "max_seq": max_seq, "flash_prefill": not a.no_flash_prefill,
+             "max_seq": max_seq, "kv": eng.kv_placement(),
+             "flash_prefill": not a.no_flash_prefill,
              "flash_decode": not a.no_flash_decode, "rows": rows,
              "free_vram": free}, indent=1))
         print(f"wrote {a.json}")

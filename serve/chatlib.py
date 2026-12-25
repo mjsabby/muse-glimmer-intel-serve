@@ -296,15 +296,27 @@ def _shard_weights(cfg: dict, shards: int, q8: bool, *, draft=False) -> float:
         return h * (2 * bf16 + size * layers * (2 * q + ffn) / shards)
     if cfg["num_key_value_heads"] % shards == 0:
         kv //= shards
-    # Embedding and norms stay BF16, even on a Q8 target.
-    v = cfg["vocab_size"]
-    linears = (layers * (3 * q + ffn) + v) / shards + layers * 2 * kv
-    return h * (2 * (v + 4 * layers + 1) + size * linears)
+    # Norms stay BF16, even on a Q8 target. The embedding is in system RAM.
+    linears = (layers * (3 * q + ffn) + cfg["vocab_size"]) / shards + layers * 2 * kv
+    return h * (2 * (4 * layers + 1) + size * linears)
+
+
+def available_ram() -> int:
+    """MemAvailable: what can be had without swapping, page cache included."""
+    try:
+        with open("/proc/meminfo") as f:
+            return next(int(l.split()[1]) * 1024 for l in f if l.startswith("MemAvailable:"))
+    except (OSError, StopIteration):
+        return 0
 
 
 def auto_max_seq(model: str, *, gpus: int, q8: bool, assistant: str | None,
-                 q8_assistant: bool, vision_on_card: bool, chunk: int, shards: int = 0) -> int:
-    """Plan for the most loaded card. Prewarm confirms the allocation at startup."""
+                 q8_assistant: bool, vision_on_card: bool, chunk: int, shards: int = 0,
+                 kv_resident: str = "vram", ram: int | None = None) -> int:
+    """Plan for the most loaded card. Prewarm confirms the allocation at startup.
+
+    Positions the cards cannot hold go to system RAM (unless kv_resident is
+    "vram"), so there the answer is usually the checkpoint's own ceiling."""
     GiB = float(1 << 30)
     cards = max(1, gpus)
     shards = shards or cards
@@ -317,8 +329,8 @@ def auto_max_seq(model: str, *, gpus: int, q8: bool, assistant: str | None,
         w += _shard_weights(load_json(assistant, "config.json"), shards, q8_assistant, draft=True)
     if vision_on_card:
         w += 3.72 * GiB / shards
-    # BF16 + DFlash-2 measured ~1.1 GiB/shard outside weights, KV and
-    # RoPE at chunk 2048. Leave room for runtime and oneDNN workspaces.
+    # BF16 + DFlash-2 measured ~1.1 GiB/shard outside weights and KV at
+    # chunk 2048. Leave room for runtime and oneDNN workspaces.
     reserve = (0.55 + 0.25 * (chunk / 512.0) + (0.9 if vision_on_card else 0)) * GiB
     if q8:
         widest = txt["vocab_size"] if assistant else txt["intermediate_size"]
@@ -326,8 +338,7 @@ def auto_max_seq(model: str, *, gpus: int, q8: bool, assistant: str | None,
     slope, fixed = cache_terms(model, chunk, shards)
     free = budget - w - reserve - fixed
     ceiling = int(txt.get("max_position_embeddings", 131072))
-    per_token = slope + 4 * txt["head_dim"]  # shared half-width f32 sine and cosine
-    if free <= 0 or per_token <= 0:
+    if free <= 0 or slope <= 0:
         # Say WHY, with the numbers. A config that cannot hold its weights
         # will otherwise fail as an opaque byte count somewhere inside the
         # loader, and the fix is a flag the message can name.
@@ -337,7 +348,17 @@ def auto_max_seq(model: str, *, gpus: int, q8: bool, assistant: str | None,
             f"{fixed / GiB:.1f} GiB of sliding-window rings against "
             f"{budget / GiB:.1f} GiB.\n  Try --q8, --vision cpu, a smaller --chunk, "
             f"a quantized drafter (--q8-assistant), or more --gpus.")
-    n = min(int(free / per_token), ceiling)
+    n = free / slope
+    if kv_resident != "vram":
+        # Pinned: the embedding table, 256 bytes of sines a position, the copies
+        # of the sliding rings that Engine.mark() makes, and the rest of the KV.
+        # The engine keeps 4 GiB free, and so does this.
+        have = (available_ram() if ram is None else ram) - 7 * GiB
+        have -= 2 * txt["vocab_size"] * txt["hidden_size"] + 2 * txt["head_dim"] * ceiling
+        if kv_resident != "auto":
+            n = 0 if kv_resident == "host" else min(n, int(kv_resident))
+        n += max(0.0, have) / (slope * shards)
+    n = min(int(n), ceiling)
     p2 = 1 << max(11, int(n).bit_length() - 1)      # round DOWN to a power of two
     return max(2048, min(p2, ceiling))
 

@@ -57,12 +57,18 @@ namespace
                      "  --shards N         tensor-parallel shards (default: one per card)\n"
                      "  --chunk N          prefill block width (default 512)\n"
                      "  --max-seq N        KV allocation ceiling (default prompt+decode+64)\n"
+                     "  --kv-resident W    where the global layers' KV lives: vram (default),\n"
+                     "                     auto (what fits in VRAM, the rest in system RAM),\n"
+                     "                     host (as little VRAM as possible), or N positions.\n"
+                     "                     System RAM needs both --flash tiers; the result is\n"
+                     "                     bit-identical wherever the cache lives\n"
                      "  --decode N         greedy-decode N tokens after prefill\n"
                      "  --top K            print the last position's top-K\n"
                      "  --no-dnnl          hand-written GEMV everywhere (diagnostic)\n"
-                     "  --flash-decode     split-K decode attention: needed past ~2K context\n"
-                     "  --flash-prefill    matrix-engine prefill attention (faster, and a\n"
-                     "                     LOOSER numerical contract - envelope-gated)\n"
+                     "  --flash-prefill    matrix-engine attention for prefill and verification\n"
+                     "                     (faster, and a LOOSER numerical contract: envelope-\n"
+                     "                     gated)\n"
+                     "  --flash-decode     the same for decode steps: needed past ~2K context\n"
                      "  --assistant DIR    DFlash drafter; runs one drafting round after prefill\n"
                      "  --draft-rounds N   greedy speculative decoding for N rounds\n"
                      "  --pixels FILE      f64 [N, patch_dim] pixel values (with --grid)\n"
@@ -88,7 +94,7 @@ int main(int argc, char **argv)
     std::string model, ids_spec, out_dir = "out/gpu", revision = "main", assistant, pixels_path, grid_spec;
     int64_t chunk = 512, max_seq = 0, decode_n = 0;
     int gpus = 2, shards = 0, topk = 5;
-    int64_t draft_rounds = 0;
+    int64_t draft_rounds = 0, kv_resident = muse::gpu::KV_VRAM;
     bool no_dnnl = false, flash_prefill = false, flash_decode = false;
     std::string vision_on = "gpu";
     bool q8 = false, q8_assistant = false;
@@ -132,6 +138,15 @@ int main(int argc, char **argv)
             chunk = std::stoll(next());
         else if (a == "--max-seq")
             max_seq = std::stoll(next());
+        else if (a == "--kv-resident")
+        {
+            const std::string v = next();
+            kv_resident = v == "vram"   ? int64_t(muse::gpu::KV_VRAM)
+                          : v == "auto" ? int64_t(muse::gpu::KV_AUTO)
+                          : v == "host" ? int64_t(muse::gpu::KV_HOST)
+                          : std::stoll(v) > 0 ? int64_t(std::stoll(v))
+                                              : int64_t(muse::gpu::KV_HOST);
+        }
         else if (a == "--decode")
             decode_n = std::stoll(next());
         else if (a == "--top")
@@ -234,6 +249,7 @@ int main(int argc, char **argv)
         opt.shards = shards;
         opt.block = chunk;
         opt.max_seq = max_seq;
+        opt.kv_resident = kv_resident;
         opt.no_dnnl = no_dnnl;
         opt.flash_prefill = flash_prefill;
         opt.flash_decode = flash_decode;
@@ -504,7 +520,10 @@ int main(int argc, char **argv)
            << ",\n \"q8\": " << (q8 ? "true" : "false")
            << ",\n \"flash_prefill\": " << (flash_prefill ? "true" : "false")
            << ",\n \"chunk\": " << chunk
-           << ",\n \"max_seq\": " << max_seq << ",\n \"prefill_tok_s\": "
+           << ",\n \"max_seq\": " << max_seq
+           << ",\n \"kv_resident\": " << eng->kv_placement().resident
+           << ",\n \"kv_host_bytes\": " << eng->kv_placement().host_bytes
+           << ",\n \"prefill_tok_s\": "
            << (tm.prefill_s > 0 ? double(tm.prefill_tokens) / tm.prefill_s : 0.0)
            << ",\n \"decode_tok_s\": "
            << (tm.decode_s > 0 ? double(tm.decode_tokens) / tm.decode_s : 0.0)

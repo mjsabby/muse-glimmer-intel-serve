@@ -17,8 +17,8 @@ Gate counts, all green as of this writing:
 | suite | checks | needs |
 |---|---:|---|
 | `./run_tiny.sh` | 30 | CPU only |
-| `./run_gpu_gates.sh` | 30 | the B70 box |
-| `.venv/bin/python -m tests.serve_tests` | 50 (2 specific to 1.5) | CPU only, cached tokenizer |
+| `./run_gpu_gates.sh` | 42 | the B70 box |
+| `.venv/bin/python -m tests.serve_tests` | 59 (2 specific to 1.5) | CPU only, cached tokenizer |
 | `.venv/bin/python -m tests.live_api_tests` | varies with optional image and near-ties | the box, a running server |
 
 ---
@@ -118,10 +118,91 @@ patches produced 12 merged rows; max f64 feature error was 2.53e-13.
 
 The GPU's cached and cold proposal paths agreed on all 15 slots after a
 7-row rejection at prompt lengths 53, 2040 and 4091, including both ring
-wraps. Q8 target + Q8 assistant prewarmed at 1,048,576 positions and served
-short requests with 5.09 GiB/card free. This is a capacity check, **not** a
-million-token retrieval result. The remaining historical measurements below
-are for 1.0 unless noted.
+wraps.
+
+### The whole 1,048,576-token context
+
+1.5 BF16 target, Q8 DFlash-2, CPU vision, `./run.sh`: 642,048 positions of the
+global layers' KV cache in VRAM, the rest in system RAM
+([how](docs/gpu.md#kv-cache-in-system-ram---kv-resident)).
+
+**It answers.** `tools/longctx.py` through the server, one haystack of
+1,039,954 tokens with six needles in it, a question about each:
+
+| needle at | position lives in | answer | seconds |
+|---:|---|---|---:|
+| 2% | VRAM | found | 1,105.1 (the whole prompt) |
+| 30% | VRAM | found | 2.3 |
+| 55% | VRAM | found | 2.1 |
+| 70% | system RAM | found | 2.2 |
+| 85% | system RAM | found | 2.1 |
+| 98% | system RAM | found | 2.3 |
+
+Six of six. The prompt took 18 minutes 25 seconds, 941 tok/s on average. When
+sampled 14 minutes in, both cards were at their 230 W limit and running at 2.2 to
+2.3 GHz instead of 2.8. The questions after the first one found all but their last
+few tokens in the cache.
+
+**And goes on answering.** Another run, as a conversation: a prompt of 1,035,981
+tokens and a question about it (18 minutes 19 seconds), then "count from 1 to 1250"
+(2,700 tokens at 114 tok/s, nearly all of them drafted), then two more questions
+about the text. The answer in the middle is longer than the sliding layers remember
+and the client sends back something shorter in its place, which used to mean
+reading everything again. The next turn reused 1,036,017 tokens and took 2.3
+seconds, the one after it 2.1, and all three needles were right.
+
+**Where a row lives changes nothing.** 40,001 tokens of real text, 20 speculative
+rounds, then 12 plain decode steps, on the 30B: the same tokens and the same final
+logits bit for bit with all of the cache in VRAM, 30,208 positions of it, and 256.
+
+**Speed by depth** (`tools/bench.py --jump`, which sets the cache length instead of
+prefilling it, and flatters the result a little: behind 131,072 tokens of real text
+it was 1858 tok/s, 17.5 tok/s and 16 + 73 ms):
+
+| positions in the cache | prefill 2048, tok/s | decode, tok/s | a round of speculation: draft + verify |
+|---:|---:|---:|---:|
+| 2,048 | 2508 | 18.2 | 16 + 68 ms |
+| 65,536 | 2173 | 18.0 | 16 + 70 ms |
+| 131,072 | 1902 | 18.0 | 16 + 71 ms |
+| 262,144 | 1510 | 17.8 | 16 + 73 ms |
+| 524,288 | 1057 | 17.5 | 16 + 76 ms |
+| 642,000 | 929 | 17.3 | 16 + 78 ms |
+| 786,432 | 821 | 16.1 | 16 + 85 ms |
+| 1,040,000 | 682 | 9.5 | 16 + 112 ms |
+
+Decode is within 6% of its speed in an empty cache up to the last position in VRAM.
+Beyond it a step waits for system RAM: 2.5 GiB per card at the last depth, 95 ms at
+the 28 GB/s of the link. A verification block reads the same rows as a single token,
+which is why speculation is worth more there. These are short measurements at full
+clock: the prompt above took 13% longer than they add up to.
+
+**And before that depth**, against the engine this replaced (`b0016c5`), same
+target and drafter, `--max-seq 65536` for both:
+
+| tok/s | empty cache | 16,384 | 60,000 |
+|---|---:|---:|---:|
+| pp512 | 2112 → 2157 | 1750 → 2056 | 1283 → 1848 |
+| pp2048 | 2419 → 2540 | 2004 → 2430 | 1416 → 2185 |
+| pp4096 | 2363 → 2530 | 1994 → 2429 | 1408 → 2179 |
+| tg48 | 18.36 → 18.35 | 17.24 → 18.06 | 16.40 → 17.82 |
+
+The old engine decoded with the exact kernel below 1024 tokens, at 14.24 tok/s with
+512 in the cache and 12.17 with 900. That is 18.25 and 18.22 now. Speculation
+accepts what it did: over 20 mixed prompts of up to 400 tokens, greedy, 2.88 drafts
+a round and 47.7 tok/s before, 2.88 and 47.9 after.
+
+```bash
+M=meta-models/Muse-Glimmer-1.5-30B
+./run.sh &                                              # port 8080
+.venv/bin/python tools/longctx.py --url http://127.0.0.1:8080 \
+    --lengths 1040000 --depths 0.02,0.3,0.55,0.7,0.85,0.98
+# with the server stopped:
+.venv/bin/python tools/bench.py --model $M --assistant $M-assistant --q8-assistant \
+    --max-seq 1048576 --jump -p 2048 -n 16 \
+    -d 2048,65536,131072,262144,524288,642000,786432,1040000
+```
+
+The remaining historical measurements below are for 1.0 unless noted.
 
 ---
 
@@ -544,7 +625,9 @@ envelope against the f64 oracle with the twin's own deviation as the budget.
 Calling the second kind "close enough" without naming the budget is how a
 quantization bug hides.
 
-28 checks on `tiny/tiny_text`, `tiny/tiny_vision` and `tiny/tiny_dflash`:
+42 checks on `tiny/tiny_text`, `tiny/tiny_vision`, `tiny/tiny_dflash` and, for
+everything about flash attention, `tiny/tiny_wide`, which has the 30B's attention
+shape because the kernel has no other:
 
 | gate | compares | strength |
 |---|---|---|
@@ -556,11 +639,13 @@ quantization bug hides.
 | rerun bit-identical | the engine against itself | **bitwise** |
 | shards 2: 1 card == 2 cards, prefill **and** decode | placement is not arithmetic | **bitwise** |
 | 2-card rerun bit-identical | the all-reduce is order-fixed | **bitwise** |
-| flash tier inside the twin's envelope | `--flash-prefill` | envelope (max abs 3.906e-03, argmax 1/1, top-20 90%) |
+| flash kernel vs a float64 softmax | 32 shapes of random data, unusable rows filled with huge values | max abs 5.6e-06 decoding, 3.6e-03 in blocks (P is bf16 there) |
+| flash tier vs the f64 oracle | 1500 tokens prefilled + 8 decoded, 1 and 2 shards | envelope: 1.5x the exact tier's own distance (2.07e-02 against 2.58e-02) |
 | flash tier differs from the exact tier | the tier is actually engaged | inequality |
 | flash tier rerun + 1 card == 2 cards | looser numerics, not sloppy ones | **bitwise** |
-| flash-decode inside the exact path's envelope | `--flash-decode` split-K | envelope (max abs 0.000e+00 on this model) |
-| flash-decode rerun bit-identical | | **bitwise** |
+| KV in system RAM == KV in VRAM | six configurations: smallest ring, half resident, unaligned chunks, one shard, speculation, speculation across the boundary | **bitwise** |
+| the exact tiers refuse a split cache | they cannot read system RAM | behaviour |
+| rewinding past the sliding rings == never having gone on | logits **and** drafts, after every ring has wrapped | **bitwise** |
 | drafter proposals == the f64 oracle's | DFlash on GPU | **token-exact** |
 | q8 drafter (int8 DPAS) proposals == the f64 oracle's | quantized activations | **token-exact** |
 | drafter: 1 card == 2 cards | | **bitwise** |
@@ -573,8 +658,14 @@ quantization bug hides.
 | sealed engine: 15 prompt lengths | no post-seal allocation, no VRAM drift | exact (0 bytes) |
 | the seal fires without prewarm | a tripwire nobody has seen trip is untested code | behaviour |
 
-Three of these deserve their reason recorded, because each was written after a
-bug got past the others:
+The gates on flash attention and on system RAM were themselves tested: 13 faults
+put into the engine one at a time (a mask or a window off by one, no ring wrap, a
+copy that does not wait for the slot's readers, a kernel that does not wait for the
+copy, rows that never go home, slices that follow the placement, a ring copied two
+rows short...) and every one fails at least one gate.
+
+Three of the older ones deserve their reason recorded, because each was written
+after a bug got past the others:
 
 * **decode == prefill** exists because the decode path collapses the leading
   dimension to 1 and takes a different GEMM route. It is a second
@@ -597,7 +688,7 @@ not how fast it is.
 
 Two suites, split by what they can prove without the weights.
 
-**`tests/serve_tests.py` — 46 checks, no GPU.** The engine is faked by a
+**`tests/serve_tests.py` — 59 checks, no GPU.** The engine is faked by a
 deterministic target *addressed by cache position*: the distribution after a
 cache of length L is a point mass on `script[L - prompt_len]`. That detail is
 the test. A fake that advanced a cursor per call passes the speculative accept
@@ -614,13 +705,19 @@ withdrawn after one use, hard no-thinking makes `self` illegal while direct
 answers and tools remain legal, the mask is `None` inside the body); greedy
 speculative output identical to greedy plain on the fake; raw `/v1/completions`
 using the prompt verbatim; and all three wire formats end to end, including the
-second turn of a tool call, an api key, and the errors that must stay errors.
+second turn of a tool call, an api key, and the errors that must stay errors, also
+for a stream. Rewind points run on an engine whose library keeps the books of a
+sliding ring and refuses to read a row that is gone. Long prompts must keep a
+stream alive on all three protocols, end when nobody listens any more, and leave
+`/health` answering.
 
-**`tests/live_api_tests.py` — 37 checks, on the box.** What only the weights
+**`tests/live_api_tests.py` — 39 checks, on the box.** What only the weights
 can show: the channel split on a real turn, determinism from a known cache
 state, the speculative tie property (§6f), `tool_choice` forcing a recipient
 the model did not want, guided JSON parsing, streamed == non-streamed,
-prefix reuse being both a speed-up and the same answer, hard no-thinking over
+prefix reuse being both a speed-up and the same answer, a turn after an answer
+longer than the sliding rings resuming at the end of the previous prompt, a client
+that hangs up ending its prompt, hard no-thinking over
 Chat Completions and Anthropic Messages, both other protocols, an image changing
 the answer, and context overflow / `input_audio` / empty-messages returning 400.
 
@@ -633,10 +730,9 @@ strongest statement available. It does **not** generalize to "greedy
 speculative output is bit-identical to greedy plain output on the 30B", and the
 plan's Phase 10 exit gate as written asked for exactly that. It cannot hold:
 
-* a speculatively verified token's logits come from a **16-row** forward —
-  oneDNN matmul, tile-softmax attention;
-* a plain decode's come from a **1-row** forward — hand-written GEMV, split-K
-  attention.
+* a speculatively verified token's logits come from a **16-row** forward;
+* a plain decode's come from a **1-row** forward, which multiplies by the weights
+  differently and cuts attention's keys into other slices.
 
 Different arithmetic, both inside the twin's envelope, neither of them "the"
 answer. Making them identical would mean verifying 16 tokens with 16 separate
@@ -704,7 +800,9 @@ per run, so a pass cannot come from the checkpoint having memorized anything.
 | 65 632 | found | found | found |
 | **131 517** | **found** | **found** | **found** |
 
-12 of 12, the last three at 111 s of prefill each on two B70s. The answer is
+12 of 12, the last three at 111 s of prefill each on two B70s. That was 1.0, one
+needle to a haystack; 1.5 at a million tokens is
+[above](#the-whole-1048576-token-context). The answer is
 scored across both channels: a code recalled in `reasoning_content` and not
 repeated is still retrieval, and scoring only `content` would call it a miss.
 

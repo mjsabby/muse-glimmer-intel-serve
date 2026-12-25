@@ -1,7 +1,7 @@
 """Live serving gates: the properties that only a real model can show.
 
     .venv/bin/python -m tests.live_api_tests --url http://127.0.0.1:8123
-    .venv/bin/python -m tests.live_api_tests --spawn --gpus 2 --max-seq 8192
+    .venv/bin/python -m tests.live_api_tests --spawn --gpus 2
 
 tests/serve_tests.py already covers the wire formats against a faked engine.
 What is left needs the weights:
@@ -10,7 +10,9 @@ What is left needs the weights:
     whole contract of the drafter, and the only one worth gating
   * `tool_choice` actually forcing a recipient the model did not pick freely
   * guided JSON producing parseable JSON
-  * cross-turn prefix reuse being a speed-up and not a wrong answer
+  * cross-turn prefix reuse being a speed-up and not a wrong answer, also after
+    an answer longer than the sliding layers remember
+  * a long prompt being heard from while it runs, and dropped when nobody waits
   * an image reaching the tower and changing the answer
 """
 from __future__ import annotations
@@ -92,9 +94,9 @@ def gate_speculation(url: str) -> None:
     """What speculation actually guarantees here.
 
     NOT bit-identity with plain decoding, and the reason is structural: a
-    speculatively verified token's logits come from a 16-row forward (oneDNN
-    matmul, tile-softmax attention) while a plain decode's come from a 1-row
-    forward (hand-written GEMV, split-K attention). Those are different
+    speculatively verified token's logits come from a 16-row forward while a
+    plain decode's come from a 1-row forward, which multiplies by the weights
+    differently and slices attention's keys differently. Those are different
     arithmetic — both inside the twin's envelope, neither of them "the"
     answer — so at a NEAR-TIE the two paths can pick differently. Making them
     identical would mean verifying 16 tokens with 16 separate decodes, which
@@ -318,6 +320,48 @@ def gate_prefix_reuse(url: str) -> None:
     check(text_of(b) == text_of(c), "reused-cache answer == cold-cache answer")
 
 
+def gate_long_prompts(url: str) -> None:
+    print("== long prompts ==")
+    from tools.longctx import FILLER
+
+    def text(what: str, paragraphs: int) -> str:
+        return f"{what}.\n\n" + "".join(FILLER.format(i=i + 1) for i in range(paragraphs))
+
+    quiet = {"reasoning_effort": "none"}
+    if get(url, "/health").get("prefix_reuse", True):
+        # The sliding layers keep 2048 tokens more than a window. After an answer
+        # longer than that, going back to where it began needs the copy the
+        # engine put aside there.
+        ask = msg(text("The log of the survey", 60) +
+                  "Count from 1 to 1250 in digits, separated by spaces. Write nothing else.")
+        a = post(url, "/v1/chat/completions", brief(messages=ask, max_tokens=2700, **quiet))
+        n, out = a["usage"]["prompt_tokens"], a["usage"]["completion_tokens"]
+        follow = ask + [{"role": "assistant", "content": "(done)"},
+                        {"role": "user", "content": "How many numbered paragraphs does the log "
+                                                    "have? Reply with the number alone."}]
+        b = post(url, "/v1/chat/completions", brief(messages=follow, **quiet))
+        check(out > 2048 and b["usage"]["prefill_reused"] >= n - 1,
+              "a turn after a long answer resumes at the end of the last prompt",
+              f"{b['usage']['prefill_reused']} of {n} tokens after an answer of {out}")
+        check("60" in text_of(b), "and has read what it resumed from", text_of(b)[:40])
+
+    req = urllib.request.Request(
+        url + "/v1/chat/completions", method="POST",
+        data=json.dumps(brief(messages=msg(text("Another log altogether", 700)),
+                              stream=True)).encode(),
+        headers={"content-type": "application/json"})
+    heard = 0
+    with urllib.request.urlopen(req, timeout=600) as r:
+        while heard < 2:
+            heard += r.readline().startswith(b": ")
+    check(True, "a stream is heard from during its prompt")
+    t0 = time.time()
+    c = post(url, "/v1/chat/completions", brief(messages=msg("Say hello."), **quiet))
+    dt = time.time() - t0
+    check(bool(text_of(c)) and dt < 10, "and hanging up ends it",
+          f"the next request was answered in {dt:.1f} s, where the prompt had ~25 to go")
+
+
 def gate_protocols(url: str) -> None:
     print("== the other two protocols ==")
     a = post(url, "/v1/messages",
@@ -427,7 +471,8 @@ def main() -> int:
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-30B")
     ap.add_argument("--assistant", default="meta-models/Muse-Glimmer-30B-assistant")
     ap.add_argument("--gpus", type=int, default=2)
-    ap.add_argument("--max-seq", type=int, default=8192)
+    ap.add_argument("--max-seq", type=int, default=None,
+                    help="for --spawn; by default the server derives it")
     ap.add_argument("--image", default=None, help="a png/jpg to run the vision gate on")
     a = ap.parse_args()
 
@@ -437,7 +482,8 @@ def main() -> int:
         proc = subprocess.Popen(
             [sys.executable, "-m", "serve.server", "--model", a.model,
              "--assistant", a.assistant, "--q8-assistant", "--gpus", str(a.gpus),
-             "--max-seq", str(a.max_seq), "--port", port, "--vision", "cpu"])
+             "--port", port, "--vision", "cpu",
+             *(["--max-seq", str(a.max_seq)] if a.max_seq else [])])
     try:
         wait_up(a.url)
         h = get(a.url, "/health")
@@ -450,6 +496,7 @@ def main() -> int:
         gate_json(a.url)
         gate_streaming(a.url)
         gate_prefix_reuse(a.url)
+        gate_long_prompts(a.url)
         gate_protocols(a.url)
         gate_vision(a.url, a.image)
         gate_video(a.url)

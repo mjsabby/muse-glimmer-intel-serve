@@ -100,9 +100,18 @@ if(MUSE_GPU)
 
   add_library(muse_gpu_backend STATIC
     src/gpu/gpu_engine.cpp
+    src/gpu/flash_attention.cpp
   )
   target_include_directories(muse_gpu_backend PUBLIC src)
   target_compile_options(muse_gpu_backend PRIVATE ${GPU_SYCL_COMPILE})
+  # The flash attention kernel holds a thread's whole working set in registers
+  # and needs 256 of them. Ahead of time that is an option of the device
+  # compiler, for everything it is given at once, and every other kernel wants
+  # the 128 (and twice the threads) it has. So this file's device code is
+  # compiled to the end on its own, instead of being left to the final link.
+  # Without the option it still works, spilling registers, ten times slower.
+  set_source_files_properties(src/gpu/flash_attention.cpp PROPERTIES COMPILE_OPTIONS
+      "-fno-sycl-rdc;-Xsycl-target-backend=spir64_gen;-device bmg-g31 -options -ze-opt-large-register-file")
 
   option(MUSE_GPU_DNNL "Use oneDNN/XMX for the fast prefill tier" ON)
   if(MUSE_GPU_DNNL)
@@ -122,6 +131,11 @@ if(MUSE_GPU)
   target_compile_options(muse-gpu PRIVATE -fp-model=precise)
   target_link_libraries(muse-gpu PRIVATE muse_gpu_backend)
   target_link_options(muse-gpu PRIVATE ${GPU_SYCL_COMPILE} ${GPU_AOT_LINK})
+
+  add_executable(flash-attention-test tests/flash_attention_test.cpp)
+  target_compile_options(flash-attention-test PRIVATE ${GPU_SYCL_COMPILE})
+  target_link_libraries(flash-attention-test PRIVATE muse_gpu_backend)
+  target_link_options(flash-attention-test PRIVATE ${GPU_SYCL_COMPILE} ${GPU_AOT_LINK})
 
   # The C ABI the Python serving frontend binds with ctypes. Same engine, same
   # numerics; serve/ owns tokenization, sampling, grammars and protocols.

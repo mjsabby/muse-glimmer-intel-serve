@@ -4,10 +4,10 @@
 source /opt/intel/oneapi/setvars.sh
 cmake --build build-gpu --target muse-intel-serve      # libmuse-intel-serve.so
 
-ZES_ENABLE_SYSMAN=1 .venv/bin/python -m serve.server \
+.venv/bin/python -m serve.server \
     --model meta-models/Muse-Glimmer-1.5-30B \
     --assistant meta-models/Muse-Glimmer-1.5-30B-assistant --q8-assistant \
-    --gpus 2 --max-seq 65536 --vision cpu --port 8123
+    --gpus 2 --vision cpu --port 8123
 ```
 
 Add `--no-thinking` to that command for a server-wide hard disable. For one
@@ -16,8 +16,7 @@ clients can send `"thinking": {"type": "disabled"}`.
 
 Three protocols over one engine: OpenAI Chat Completions, OpenAI Responses,
 Anthropic Messages, plus raw `/v1/completions`, `/v1/models`, `/health` and
-`/metrics`. `ZES_ENABLE_SYSMAN=1` is what lets the driver report free VRAM;
-without it the startup line and `/health` say so rather than print a zero.
+`/metrics`.
 
 The split is the siblings': **the engine owns weights, caches and the forward
 pass; Python owns tokenization, chat rendering, sampling, grammars, protocols
@@ -29,32 +28,45 @@ everything above them is easier to change in Python.
 
 `--max-seq` defaults to a value **derived from the checkpoint**: card count,
 weight bytes at the chosen tier, the drafter, whether the tower is resident,
-and the KV slope — which for this model is only the 13 global layers, since the
-39 sliding ones hold a fixed `window + chunk` ring whatever the context is. A
-planner that ignores that split gets the slope wrong by 4×.
+the KV slope, and the free system RAM. The slope is only the 13 global layers',
+6.5 KiB per position per card on two cards, since the 39 sliding ones hold a fixed
+`window + chunk` ring whatever the context is. A planner that ignores that split
+gets it wrong by 4×.
 
-| Glimmer 1.5, two B70s, chunk 2048, CPU vision | derived `--max-seq` |
-|---|---:|
-| BF16 + BF16 drafter | 32 768 |
-| BF16 + Q8 drafter | 131 072 |
-| BF16 plain | 262 144 |
-| Q8 + Q8 drafter | 1 048 576 |
+What does not fit on the cards goes to system RAM (`--kv-resident auto`, the
+default), so on a machine with 24 GiB to spare the answer for 1.5 is the model's
+own ceiling, 1 048 576, on every tier. The first positions stay in VRAM, and a
+conversation that ends before the boundary runs exactly as if there were no other
+kind:
 
-The planner counts the device-resident projections and replicated embeddings,
-not the entire HF snapshot (the vision tower can live on the CPU). Each shard
-holds one KV head and half of each hidden-state tap. BF16 with a Q8 drafter
-leaves 1.42 GiB/card free at 65 536 and 0.98 GiB/card at 131 072. These are
-allocation limits, not retrieval measurements. 1.0 remains capped at 131 072.
+| Glimmer 1.5, two B70s, chunk 2048, CPU vision | positions in VRAM | in system RAM at 1M | `--kv-resident vram` derives |
+|---|---:|---:|---:|
+| BF16 + Q8 drafter (`./run.sh`) | 642 048 | 5.0 GiB | 524 288 |
+| BF16 + BF16 drafter | 473 856 | 7.1 GiB | 262 144 |
+| BF16 alone | 950 784 | 1.2 GiB | 524 288 |
+| Q8 + Q8 drafter | 1 048 576 | none | 1 048 576 |
+
+The embedding table (2.5 GiB) is always in system RAM. So are the copies of the
+sliding rings that [prefix reuse](#cross-turn-prefix-reuse) goes back to, up to
+2.4 GiB once long prompts have been served. The engine leaves 4 GiB free and
+refuses to start rather than pin more. 1.0 remains capped at 131 072.
+
+`--kv-resident` also takes `vram` (everything on the cards, or refuse to start),
+`host`, or a number of positions. It changes speed past the boundary and nothing
+else: any placement gives the same bits. [gpu.md](gpu.md#kv-cache-in-system-ram---kv-resident)
+has how it works and what it costs, and `/health` and `/metrics` report where the
+cache is.
 
 None of this is trusted. The engine prewarms every reachable shape at the
 deepest position it was built for and then seals, so **a configuration that
 cannot serve fails during startup**:
 
 ```
-RuntimeError: muse_open failed: gpu: device 0: out of memory allocating 24 MiB
-  The KV cache is sized by --max-seq (currently 8192). Retry with a smaller
-  --max-seq, add --q8 to halve the weights, use --vision cpu to keep the tower
-  off the cards, or spread across more of them with --gpus.
+RuntimeError: muse_open failed: gpu: out of memory: 662284 of the KV cache's 1048576 positions fit in VRAM
+  The KV cache is sized by --max-seq (currently 1048576). --kv-resident auto keeps
+  what does not fit on the cards in system RAM. Otherwise: a smaller --max-seq, --q8
+  to halve the weights, --vision cpu to keep the tower off the cards, or more of
+  them with --gpus.
 ```
 
 That is the whole point: memory failure is a startup event with a message that
@@ -71,6 +83,15 @@ whose entire memory design is a **static allocation**. Concurrency would mean
 either a second KV cache or two requests interleaved through one, and both give
 up the guarantee that makes the footprint checkable — see
 [gpu.md's prewarm section](gpu.md#prewarm-and-why-the-seal-alone-was-not-enough).
+
+A prompt of a million tokens is 18 minutes of prefill, so requests are built to be
+waited for and to be given up on. The prompt goes in a chunk at a time, and after
+each one the stream gets something every client is bound to ignore (an SSE comment
+with the progress, `: 40960/900000 prompt tokens`, or Anthropic's `ping`), which is
+what keeps proxies and read timeouts quiet. If the client is gone by then, the
+request ends there; what was computed stays in the cache, so a retry resumes. A
+request that is waiting for its turn gets the same treatment, and nothing blocks the
+event loop: `/health` answers throughout.
 
 ## The channel protocol, and why the parser reads token ids
 
@@ -203,9 +224,9 @@ Measured on 1.0, BF16 target + Q8 drafter, two B70s, 8192 context:
 | two sentences of prose | 15 tok/s | **31 tok/s** | 0.13 |
 
 **It is not bit-identical to plain decoding, and it cannot be.** A verified
-token's logits come from a 16-row forward — oneDNN matmul, tile-softmax
-attention — while a plain decode's come from a 1-row forward — hand-written
-GEMV, split-K attention. Those are different arithmetic, both inside the twin's
+token's logits come from a 16-row forward and a plain decode's from a 1-row
+forward, which multiplies by the weights differently and cuts attention's keys
+into other slices. Those are different arithmetic, both inside the twin's
 envelope, neither of them "the" answer. Making them identical would mean
 verifying 16 tokens with 16 separate decode steps, which is the non-speculative
 path.
@@ -226,9 +247,24 @@ The rollback bound is not a performance choice. The 39 sliding layers hold a
 ring of `window + chunk` rows, so appending at position P needs
 `[P - window, P)` intact, which holds only while `P ≥ L - chunk`. Here `L`
 includes verification rows discarded by a speculative rollback. Rewinding
-further is not slower, it is **wrong**, so the engine re-prefills instead.
+further is not slower, it is **wrong**.
 
-Two consequences to state plainly:
+What is gone by then is only the rings. The global layers keep every row, so the
+engine keeps **rewind points**: copies of the rings in system RAM, 0.2 GiB each,
+taken in a few milliseconds at the end of every prompt, at the start of its last
+chunk, and every 32K tokens along the way. A turn that diverges further back than
+the rings go resumes from the last point before the divergence, and re-prefills
+only from there. Without them, one answer longer than 2048 tokens made the next
+turn compute the whole conversation again.
+
+| where the next request diverges | resumes at |
+|---|---|
+| within the last 2048 tokens computed | exactly there |
+| at the last answer, however long (rephrased by the client, its reasoning dropped) | the end of the previous prompt |
+| in the last message, or nowhere (a retry) | the start of the previous prompt's last chunk; the end of the prompt before it, if that is nearer |
+| further back | the nearest of up to 12 points, spaced in proportion to their distance |
+
+Two consequences of reuse to state plainly:
 
 * Reuse is gated as *correct*: the answer from a reused cache equals the answer
   from a cold one.
@@ -286,7 +322,7 @@ picture.
 | `POST /v1/responses` | typed output items (`reasoning`, `message`, `function_call`), which fit this model better than a marked-up string; `previous_response_id` is refused rather than silently answered without the context it names |
 | `POST /v1/messages` | Anthropic blocks; `thinking` and `reasoning_content` are the same `to=self` channel |
 | `POST /v1/messages/count_tokens` | renders the prompt and counts it |
-| `GET /v1/models`, `/health`, `/metrics` | `/health` reports free VRAM, cache length, and whether speculation and prefix reuse are on |
+| `GET /v1/models`, `/health`, `/metrics` | `/health` reports free VRAM, cache length, where the KV cache lives, and whether speculation and prefix reuse are on |
 
 Sampling: temperature / top-k / top-p / min-p / repetition, frequency and
 presence penalties / seed / logit bias / logprobs / stop strings, with defaults
@@ -295,14 +331,15 @@ than from some other server's habits. Stops on both eos ids — 200001
 `<|end_of_text|>` and 200008 `<|eot|>`.
 
 `--api-key`, `--cors-origins`, `--trace-dir`, and cancel-on-disconnect: a
-cancelled agent turn stops costing GPU time as soon as the client goes away.
+cancelled agent turn stops costing GPU time as soon as the client goes away, in
+the middle of its prompt too.
 
 ## Gates
 
 ```bash
-.venv/bin/python -m tests.serve_tests                       # 41 checks, no GPU
+.venv/bin/python -m tests.serve_tests                       # 59 checks, no GPU
 .venv/bin/python -m tests.live_api_tests --url http://127.0.0.1:8123 \
-    --image some.png                                        # 30 checks, on the box
+    --image some.png                                        # 39 checks, on the box
 ```
 
 `serve_tests.py` fakes the engine with a **deterministic target addressed by
@@ -311,14 +348,16 @@ cursor advanced per call. That distinction is the test: a call-counting fake
 passes the speculative accept path and quietly diverges on the reject path,
 which is the one that needs testing.
 
-`tools/longctx.py` is the long-context quality check: one distinctive sentence
-at a known depth in a haystack, randomized per run, asked for back. 12 of 12
-across 4 161 / 16 491 / 65 632 / **131 517** tokens at 5%, 50% and 95% depth.
+`tools/longctx.py` is the long-context quality check: distinctive sentences at
+known depths in a haystack, randomized per run, asked for back one at a time. 6 of
+6 at **1 039 954** tokens on 1.5 ([details](../VERIFICATION.md#the-whole-1048576-token-context)),
+and before that 12 of 12 up to 131 517 on 1.0.
 The live suite runs the short version of it.
 
 `live_api_tests.py` covers what only the weights can show: the channel split,
 determinism from a known cache state, the speculative tie property above,
 `tool_choice` forcing a recipient the model did not want, guided JSON parsing,
 streamed output equalling non-streamed, prefix reuse being both a speed-up and
-the same answer, both other protocols, an image changing the answer, and the
-errors that must stay errors.
+the same answer, resuming after an answer longer than the sliding rings, dropping
+the prompt of a client that hangs up, both other protocols, an image changing the
+answer, and the errors that must stay errors.

@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from serve import chatlib                                       # noqa: E402
 from serve.atem import ChannelParser, ResponseTemplate, parse_atem_body  # noqa: E402
+from serve.engine import Engine, kv_resident_arg                # noqa: E402
 from serve.generate import GenParams, Generation, generate      # noqa: E402
 from serve.recipient import RecipientGrammar, recipients_for    # noqa: E402
 from serve.sampler import SampleParams                          # noqa: E402
@@ -83,7 +84,15 @@ class FakeEngine:
         if self.prompt_len is None:
             self.prompt_len = len(ids)
         self.cache_len += len(ids)
-        return self._at(self.cache_len)
+        self.logits = self._at(self.cache_len)
+        return self.logits
+
+    def prefill(self, ids):
+        if self.prompt_len is None:
+            self.prompt_len = len(ids)
+        for at in range(0, len(ids), self.chunk):
+            self.forward(ids[at:at + self.chunk])
+            yield min(at + self.chunk, len(ids))
 
     def forward_all(self, ids):
         self.forwards += 1
@@ -108,6 +117,10 @@ class FakeEngine:
 
     def free_mem(self):
         return [0, 0]
+
+    def kv_placement(self):
+        return {"positions": 8192, "resident": 4096, "vram_bytes": 1, "host_bytes": 1,
+                "ring_bytes": 1}
 
     def timings(self):
         return {"upload_s": 0.0, "prefill_s": 0.0, "decode_s": 0.0,
@@ -453,17 +466,141 @@ class TestSpeculativeAcceptance(unittest.TestCase):
         self.assertLessEqual(eng.cache_len, eng.max_seq)
 
     def test_rejected_rows_still_count_against_the_rewind_limit(self):
-        from unittest.mock import Mock
-        from serve.engine import Engine
-
-        eng = Engine.__new__(Engine)
-        eng.L, eng.h = Mock(), None
-        eng.L.muse_set_cache_len.return_value = 0
-        eng.window, eng.chunk = 8, 4
-        eng.reset()
-        eng._record_forward(np.arange(20), 20)
+        eng = RingEngine(window=8, chunk=4)
+        list(eng.prefill(list(range(20))))
+        eng._marks = {}
         eng.rollback(17)  # 3 rejected rows still overwrote the ring
         self.assertEqual(eng.reuse_prefix([*range(15), 42]), 0)
+
+
+class RingEngine(Engine):
+    """The real Engine over a library that keeps the books a sliding layer's
+    ring would, and refuses to run on rows that are no longer there."""
+
+    def __init__(self, window: int, chunk: int, room: int = 99):
+        from types import SimpleNamespace
+        self.window, self.chunk, self.vocab, self.h = window, chunk, 4, None
+        self.logits = np.zeros(4, dtype=np.float32)
+        self.ring = [None] * (window + chunk)   # slot -> (position, token)
+        self.n, self.saved, self.forwards = 0, {}, []
+        self.L = SimpleNamespace(
+            muse_cache_len=lambda h: self.n, muse_close=lambda h: None,
+            muse_reset=lambda h: setattr(self, "n", 0),
+            muse_set_cache_len=lambda h, n: setattr(self, "n", n) or 0,
+            muse_forward=self._forward, muse_save_rings=self._save,
+            muse_load_rings=self._load, muse_last_error=lambda: b"")
+        self.room = room
+        self.reset()
+
+    def _forward(self, h, ptr, n, out):
+        ids, cap = [int(ptr[i]) for i in range(n)], len(self.ring)
+        for p in range(max(0, self.n - self.window + 1), self.n):
+            assert self.ring[p % cap] == (p, self.cached_ids[p]), f"row {p} is gone"
+        for i, t in enumerate(ids):
+            self.ring[(self.n + i) % cap] = (self.n + i, t)
+        self.forwards.append((self.n, n))
+        self.n += n
+        return self.n
+
+    def _save(self, h, slot):
+        if slot >= self.room:
+            return 0
+        cap = len(self.ring)
+        self.saved[slot] = (self.n, {p % cap: self.ring[p % cap]
+                                     for p in range(max(0, self.n - self.window), self.n)})
+        return 1
+
+    def _load(self, h, slot):
+        self.n, rows = self.saved[slot]
+        for s, row in rows.items():
+            self.ring[s] = row
+        return 0
+
+
+class TestRewind(unittest.TestCase):
+    """Prefix reuse past what the sliding rings hold. RingEngine asserts that
+    every forward finds the window it needs, so a wrong bound fails there."""
+
+    def _turn(self, eng, ids, answer):
+        keep = eng.reuse_prefix(ids)
+        eng.forwards.clear()
+        list(eng.prefill(ids[keep:]))
+        for t in range(answer):
+            eng.forward([7000 + t])
+        return keep
+
+    def test_a_long_answer_does_not_cost_the_next_turn_its_prefix(self):
+        eng = RingEngine(window=64, chunk=32)
+        prompt = list(range(1000))
+        self.assertEqual(self._turn(eng, prompt, answer=200), 0)
+        # the answer comes back rephrased, so everything after the prompt goes
+        self.assertEqual(self._turn(eng, prompt + [1, 2, 3], answer=200), 1000)
+        self.assertEqual(eng.forwards[0], (1000, 3))
+        # the same request again: all but its last chunk
+        self.assertEqual(self._turn(eng, prompt + [1, 2, 3], answer=0), 1000)
+        # the copy at 1000 holds one window, so 995 is out of its reach
+        self.assertEqual(self._turn(eng, prompt[:995] + [9], answer=0), 992)
+
+    def test_an_edit_deep_in_the_prompt_starts_from_the_mark_before_it(self):
+        eng = RingEngine(window=64, chunk=32)
+        eng.MARK_EVERY = 512
+        prompt = list(range(4000))
+        self._turn(eng, prompt, answer=100)
+        edited = prompt[:1500] + [9] + prompt[1501:]
+        self.assertEqual(self._turn(eng, edited, answer=100), 1024)
+        self.assertTrue(all(p <= len(edited) + 100 for p in eng._marks))
+        self.assertEqual(eng.cached_ids[:4000], edited)
+
+    def test_marks_are_thinned_and_survive_a_full_machine(self):
+        for slots, room in ((6, 99), (12, 4), (12, 0)):
+            eng = RingEngine(window=64, chunk=32, room=room)
+            eng.mark_slots, eng.MARK_EVERY = slots, 64
+            self._turn(eng, list(range(8000)), answer=0)
+            self.assertEqual(len(eng._marks), min(slots, room))
+            self.assertEqual(len(set(eng._marks.values())), len(eng._marks))
+            if eng._marks:
+                self.assertEqual(max(eng._marks), 8000)
+                self.assertLess(min(eng._marks), 4000)
+
+    def test_a_forward_drops_the_marks_it_writes_over(self):
+        eng = RingEngine(window=64, chunk=32)
+        self._turn(eng, list(range(200)), answer=0)
+        self.assertIn(200, eng._marks)
+        eng.rollback(190)
+        eng.forward([5])
+        self.assertNotIn(200, eng._marks)
+
+
+class TestPlanner(unittest.TestCase):
+    def test_kv_resident_spellings(self):
+        self.assertEqual([kv_resident_arg(x) for x in ("vram", "auto", " Host ", "4096", 4096, 0)],
+                         [0, -1, -2, 4096, 4096, -2])
+        for bad in ("", "gpu", "-1", "1.5"):
+            with self.assertRaises(ValueError):
+                kv_resident_arg(bad)
+
+    def test_max_seq_follows_the_cards_then_the_ram(self):
+        model = "meta-models/Muse-Glimmer-1.5-30B"
+        try:
+            chatlib.load_json(model, "config.json")
+        except Exception as e:                                   # pragma: no cover
+            raise unittest.SkipTest(f"checkpoint unavailable: {e}")
+
+        def plan(where, ram_gib, **kw):
+            args = dict(gpus=2, q8=False, assistant=model + "-assistant", q8_assistant=True,
+                        vision_on_card=False, chunk=2048)
+            return chatlib.auto_max_seq(model, **{**args, **kw}, kv_resident=where,
+                                        ram=int(ram_gib * 2**30))
+        cards = plan("vram", 0)
+        self.assertGreaterEqual(cards, 262144)
+        self.assertLess(cards, 1048576)
+        self.assertEqual(plan("auto", 64), 1048576)
+        self.assertEqual(plan("auto", 6), cards)      # nothing to spare: what the cards hold
+        self.assertEqual(plan("host", 64), 1048576)
+        self.assertLess(plan("host", 14), cards)
+        self.assertLessEqual(plan("4096", 14), plan("auto", 14))
+        with self.assertRaises(ValueError):           # and RAM is no help with the weights
+            plan("auto", 64, gpus=1)
 
 
 class TestAtemParsing(unittest.TestCase):
@@ -590,11 +727,64 @@ class TestProtocols(unittest.TestCase):
 
     def test_context_overflow_is_a_400_that_names_the_flag(self):
         c, _ = self._client(" to=user<|message|>x<|eot|>")
+        turn = {"messages": [{"role": "user", "content": "hi"}]}
+        for path, prompt in (("/v1/chat/completions", turn), ("/v1/messages", turn),
+                             ("/v1/completions", {"prompt": "hi"}),
+                             ("/v1/responses", {"input": "hi"})):
+            # A stream too: agents compact when they see this status, and a
+            # response that has already begun can no longer carry one.
+            for stream in (False, True):
+                r = c.post(path, json={"model": MODEL, "max_tokens": 99999, "stream": stream,
+                                       **prompt})
+                self.assertEqual(r.status_code, 400, path)
+                self.assertIn("--max-seq", r.json()["error"]["message"])
+
+    # ------------------------------------------------------------- long prompts
+    LONG = [{"role": "user", "content": "word " * 3000}]
+
+    def test_a_long_prompt_keeps_the_stream_alive(self):
+        """Minutes of prefill without a byte is a dead connection to a proxy.
+        What fills them must be something every client is bound to ignore."""
+        c, _ = self._client(" to=user<|message|>Hello.<|eot|>")
+        for path, body, sign in (
+                ("/v1/chat/completions", {"messages": self.LONG}, ": "),
+                ("/v1/responses", {"input": self.LONG[0]["content"]}, ": "),
+                ("/v1/messages", {"messages": self.LONG, "max_tokens": 64}, "event: ping")):
+            with c.stream("POST", path, json={"model": MODEL, "stream": True, **body}) as r:
+                lines = [l for l in r.iter_lines() if l]
+            first = next(i for i, l in enumerate(lines) if "Hello" in l)
+            self.assertGreaterEqual(sum(l.startswith(sign) for l in lines[:first]), 5, path)
+            self.assertTrue(all(l.startswith(("data: ", "event: ", ": ")) for l in lines), path)
+
+    def test_dropping_a_request_stops_its_prefill_and_frees_the_engine(self):
+        c, runner = self._client(" to=user<|message|>Hello.<|eot|>")
+        events = runner.stream(self.LONG, {})
+        self.assertEqual(next(events)["type"], "progress")
+        self.assertTrue(runner.lock.locked())
+        events.close()
+        self.assertFalse(runner.lock.locked())
+        self.assertEqual(runner.eng.forwards, 1)
+        runner.eng.prompt_len = None
         r = c.post("/v1/chat/completions",
-                   json={"model": MODEL, "max_tokens": 99999,
-                         "messages": [{"role": "user", "content": "hi"}]})
-        self.assertEqual(r.status_code, 400)
-        self.assertIn("--max-seq", r.json()["error"]["message"])
+                   json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(r.json()["choices"][0]["message"]["content"], "Hello.")
+
+    def test_health_answers_while_a_request_waits_for_the_engine(self):
+        import threading
+        c, runner = self._client(" to=user<|message|>Hello.<|eot|>")
+        got = {}
+        with c:                     # one event loop for both requests
+            runner.lock.acquire()
+            t = threading.Thread(target=lambda: got.update(r=c.post(
+                "/v1/chat/completions",
+                json={"model": MODEL, "messages": [{"role": "user", "content": "hi"}]})))
+            t.start()
+            t.join(0.3)
+            self.assertTrue(t.is_alive())
+            self.assertEqual(c.get("/health").json()["kv"]["resident"], 4096)
+            runner.lock.release()
+            t.join(20)
+        self.assertEqual(got["r"].json()["choices"][0]["message"]["content"], "Hello.")
 
     def test_api_key_is_enforced(self):
         c, _ = self._client(" to=user<|message|>x<|eot|>", api_key="secret")
@@ -670,6 +860,7 @@ class TestProtocols(unittest.TestCase):
         self.assertEqual(c.get("/health").json()["status"], "ok")
         self.assertEqual(c.get("/v1/models").json()["data"][0]["id"], MODEL)
         self.assertIn("muse_requests", c.get("/metrics").text)
+        self.assertIn("muse_kv_host_bytes 1", c.get("/metrics").text)
 
     # ----------------------------------------------------------------- anthropic
     def test_anthropic_messages(self):

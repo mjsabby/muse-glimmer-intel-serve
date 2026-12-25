@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import os
 import sys
@@ -33,7 +34,8 @@ from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 
 from serve import chatlib                                        # noqa: E402
 from serve.atem import ResponseTemplate                          # noqa: E402
-from serve.engine import Engine, VISION_CPU, VISION_GPU, VISION_OFF  # noqa: E402
+from serve.engine import (Engine, VISION_CPU, VISION_GPU, VISION_OFF,  # noqa: E402
+                          kv_resident_arg)
 from serve.generate import GenParams, Generation                 # noqa: E402
 from serve.media import MediaError, Preprocessor, expand_placeholders, split_parts  # noqa: E402
 from serve.recipient import recipients_for                       # noqa: E402
@@ -192,6 +194,19 @@ class Runner:
             speculative=bool(body.get("speculative", not d.no_spec)))
 
     # ------------------------------------------------------------------ run
+    def _exclusive(self, run):
+        """Yield run()'s events with the engine held for the whole request.
+
+        Whoever is ahead may take minutes over a long prompt, so waiting is an
+        event too: the connection stays alive, and a client that has gone does
+        not keep its place."""
+        while not self.lock.acquire(timeout=5):
+            yield {"type": "progress", "done": 0, "total": 0}
+        try:
+            yield from run()
+        finally:
+            self.lock.release()
+
     def stream(self, messages, body):
         """Yield generation events. Holds the lock for the whole request."""
         tools = chatlib.sanitize_tools(body.get("tools"))
@@ -206,7 +221,8 @@ class Runner:
             fmt = {"type": "json_schema", "json_schema": {"schema": params.json_schema}}
         else:
             messages = self.inject_format(messages, params)
-        with self.lock:
+
+        def run():
             if getattr(self.defaults, "no_prefix_reuse", False):
                 # Strict-reproducibility mode. Reuse is not WRONG (a reused
                 # cache and a cold one produce the same tokens, gated), but it
@@ -217,11 +233,7 @@ class Runner:
                 # request always returns the same bytes" wants this off.
                 self.eng.reset()
             ids, media, text = self.build(messages, tools, reasoning, fmt)
-            if len(ids) + params.max_tokens > self.eng.max_seq:
-                raise ApiError(
-                    f"prompt is {len(ids)} tokens and max_tokens is {params.max_tokens}, "
-                    f"over this server's --max-seq {self.eng.max_seq}", status=400,
-                    kind="context_length_exceeded")
+            self._check_length(ids, params)
             if media:
                 # A cache built for other pictures cannot be reused even when
                 # the tokens match; drop it rather than serve the wrong image.
@@ -243,6 +255,34 @@ class Runner:
                 if ev["type"] == "done":
                     self._account(ev)
                 yield ev
+
+        yield from self._exclusive(run)
+
+    def complete(self, prompt: str, body: dict):
+        """stream(), for a prompt used VERBATIM: no template, one channel."""
+        params = self.params(body, None)
+        ids = chatlib.encode(self.tok, prompt)
+        self._check_length(ids, params)
+
+        def run():
+            if getattr(self.defaults, "no_prefix_reuse", False):
+                self.eng.reset()
+            self.stats["requests"] += 1
+            gen = Generation(self.eng, self.tok, self.rt, params,
+                             pieces=self.pieces, eos=self.eos, raw=True)
+            for ev in gen.run(ids):
+                if ev["type"] == "done":
+                    self._account(ev)
+                yield {**ev, "type": "content"} if ev["type"] == "reasoning" else ev
+
+        yield from self._exclusive(run)
+
+    def _check_length(self, ids: list[int], params: GenParams) -> None:
+        if len(ids) + params.max_tokens > self.eng.max_seq:
+            raise ApiError(
+                f"prompt is {len(ids)} tokens and max_tokens is {params.max_tokens}, "
+                f"over this server's --max-seq {self.eng.max_seq}", status=400,
+                kind="context_length_exceeded")
 
     def _account(self, ev) -> None:
         u = ev.get("usage") or {}
@@ -350,15 +390,32 @@ def _chunk(model: str, ident: str, delta: dict, finish=None, usage=None) -> str:
     return "data: " + json.dumps(body) + "\n\n"
 
 
+def started(events):
+    """The same events, once there is a first one. What fails before that (a
+    prompt over the limit, an unreadable image) then does so before a byte of
+    the response is out, and the client gets a status instead of a broken
+    stream."""
+    return itertools.chain([next(events)], events)
+
+
+def keepalive(ev: dict) -> str:
+    """A progress event as an SSE comment. Parsers skip it; proxies and read
+    timeouts see traffic, and so does whoever is watching with curl."""
+    return f": {ev['done']}/{ev['total']} prompt tokens\n\n" if ev["total"] else ": queued\n\n"
+
+
 def chat_sse(runner: Runner, messages, body):
     model, ident = runner.model_id, rid("chatcmpl")
+    events = started(runner.stream(messages, body))
     yield _chunk(model, ident, {"role": "assistant", "content": ""})
     idx = 0
     finish, usage, spec = "stop", {}, None
     calls = []
-    for ev in runner.stream(messages, body):
+    for ev in events:
         t = ev["type"]
-        if t == "content":
+        if t == "progress":
+            yield keepalive(ev)
+        elif t == "content":
             yield _chunk(model, ident, {"content": ev["text"]})
         elif t == "reasoning":
             yield _chunk(model, ident, {"reasoning_content": ev["text"]})
@@ -418,7 +475,8 @@ def create_app(runner: Runner, defaults):
     async def _run_blocking(gen_factory, request: Request):
         """Run the (blocking) generator on a worker thread and forward its
         events, dropping the request if the client goes away — a cancelled
-        agent turn should stop costing GPU time immediately."""
+        agent turn should stop costing GPU time immediately. That is checked
+        between events, which during a long prompt is between its chunks."""
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue = asyncio.Queue(maxsize=64)
         stop = threading.Event()
@@ -448,6 +506,25 @@ def create_app(runner: Runner, defaults):
                 yield item
         finally:
             stop.set()
+            # The worker may be waiting for room in a queue nobody reads any
+            # more, holding the engine.
+            while not queue.empty():
+                queue.get_nowait()
+
+    async def _run_streamed(gen_factory, request: Request) -> StreamingResponse:
+        pieces = _run_blocking(gen_factory, request)
+        first = await anext(pieces, "")
+
+        async def sse():
+            yield first
+            async for piece in pieces:
+                yield piece
+        return StreamingResponse(sse(), media_type="text/event-stream")
+
+    async def _run_collected(gen_factory, request: Request) -> dict:
+        """The same for a request that wants one answer at the end. Never on the
+        event loop itself: /health has to answer during a ten-minute prompt."""
+        return _collect([ev async for ev in _run_blocking(gen_factory, request)])
 
     @app.post("/v1/chat/completions")
     async def chat_completions(request: Request, authorization: str | None = Header(None),
@@ -460,12 +537,8 @@ def create_app(runner: Runner, defaults):
         if body.get("n") not in (None, 1):
             raise ApiError("n > 1 is not supported: one engine, one cache, one completion")
         if body.get("stream"):
-            async def sse():
-                async for piece in _run_blocking(lambda: chat_sse(runner, messages, body),
-                                                 request):
-                    yield piece
-            return StreamingResponse(sse(), media_type="text/event-stream")
-        out = _collect(runner.stream(messages, body))
+            return await _run_streamed(lambda: chat_sse(runner, messages, body), request)
+        out = await _run_collected(lambda: runner.stream(messages, body), request)
         return JSONResponse(_message(out, runner.model_id))
 
     @app.post("/v1/completions")
@@ -479,27 +552,13 @@ def create_app(runner: Runner, defaults):
         prompt = body.get("prompt")
         if not isinstance(prompt, str):
             raise ApiError("prompt must be a string")
-        tools = None
-        params = runner.params(body, tools)
-        ids = chatlib.encode(runner.tok, prompt)
-        with runner.lock:
-            if getattr(runner.defaults, "no_prefix_reuse", False):
-                runner.eng.reset()
-            runner.stats["requests"] += 1
-            gen = Generation(runner.eng, runner.tok, runner.rt, params,
-                             pieces=runner.pieces, eos=runner.eos, raw=True)
-            text, done = "", None
-            for ev in gen.run(ids):
-                if ev["type"] in ("content", "reasoning"):
-                    text += ev["text"]
-                elif ev["type"] == "done":
-                    done = ev
-                    runner._account(ev)
+        out = await _run_collected(lambda: runner.complete(prompt, body), request)
         return JSONResponse({
             "id": rid("cmpl"), "object": "text_completion", "created": now(),
             "model": runner.model_id,
-            "choices": [{"index": 0, "text": text, "finish_reason": done["finish_reason"]}],
-            "usage": _usage(done["usage"], done["spec"])})
+            "choices": [{"index": 0, "text": out["content"],
+                         "finish_reason": out["finish_reason"]}],
+            "usage": _usage(out["usage"], out["spec"])})
 
     @app.get("/v1/models")
     async def models():
@@ -516,6 +575,7 @@ def create_app(runner: Runner, defaults):
                 "speculative": runner.eng.spec_block > 1,
                 "prefix_reuse": not getattr(defaults, "no_prefix_reuse", False),
                 "vision": runner.eng.has_vision,
+                "kv": runner.eng.kv_placement(),
                 "free_vram_gib": [round(f / 2**30, 3) for f in free]}
 
     @app.get("/metrics")
@@ -526,18 +586,28 @@ def create_app(runner: Runner, defaults):
         lines += [f"muse_engine_{k} {v}" for k, v in t.items()]
         if s["spec_drafted"]:
             lines.append(f"muse_spec_accept_rate {s['spec_accepted'] / s['spec_drafted']:.4f}")
+        lines += [f"muse_kv_{k} {v}" for k, v in runner.eng.kv_placement().items()]
         for i, f in enumerate(runner.eng.free_mem()):
             lines.append(f'muse_free_vram_bytes{{card="{i}"}} {f}')
         return PlainTextResponse("\n".join(lines) + "\n")
 
     from serve.anthropic_api import mount_anthropic
     from serve.responses_api import mount_responses
-    mount_anthropic(app, runner, auth, _run_blocking)
-    mount_responses(app, runner, auth, _run_blocking)
+    mount_anthropic(app, runner, auth, _run_streamed, _run_collected)
+    mount_responses(app, runner, auth, _run_streamed, _run_collected)
     return app
 
 
 # ---------------------------------------------------------------------- main
+
+def _kv_resident(v: str) -> str:
+    v = v.strip().lower()
+    try:
+        kv_resident_arg(v)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+    return v
+
 
 def build_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--model", default="meta-models/Muse-Glimmer-30B")
@@ -552,7 +622,14 @@ def build_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--shards", type=int, default=0)
     ap.add_argument("--max-seq", type=int, default=None,
                     help="KV allocation ceiling (default: derived from the checkpoint "
-                         "size, the card count and the tier)")
+                         "size, the card count, the tier and, unless --kv-resident vram, "
+                         "the free system RAM)")
+    ap.add_argument("--kv-resident", type=_kv_resident, default="auto", metavar="WHERE",
+                    help="where the part of the KV cache that grows with context lives. auto "
+                         "(default): on the cards as far as it fits, the rest in system RAM. "
+                         "vram: all on the cards, or refuse to start. host: in system RAM. A "
+                         "number: that many positions on the cards. It changes speed past the "
+                         "resident positions, and not one bit of any answer")
     ap.add_argument("--chunk", type=int, default=2048,
                     help="widest prefill block. 2048 measured 1.11x the BF16 prefill of 512 and 1.9x the Q8 prefill (the Q8 tier dequantizes a weight per BLOCK, so a wider block amortizes it), at ~0.8 GiB/card more scratch")
     ap.add_argument("--q8", action="store_true", help="Q8_0 weights for the target")
@@ -604,7 +681,9 @@ def resolve_max_seq(a) -> None:
         a.max_seq = chatlib.auto_max_seq(
             a.model, gpus=a.gpus, q8=a.q8, assistant=a.assistant,
             q8_assistant=a.q8_assistant, vision_on_card=(a.vision == "gpu"),
-            chunk=a.chunk, shards=a.shards)
+            chunk=a.chunk, shards=a.shards,
+            # the exact attention kernels cannot read system RAM
+            kv_resident="vram" if a.no_flash_prefill or a.no_flash_decode else a.kv_resident)
     except ValueError as e:
         raise SystemExit(f"[serve] {e}")
     print(f"[serve] --max-seq {a.max_seq} (derived; pass --max-seq to override)",
@@ -621,7 +700,7 @@ def make_runner(a) -> Runner:
                  q8_assistant=a.q8_assistant, flash_prefill=not a.no_flash_prefill,
                  flash_decode=not a.no_flash_decode, vision=place,
                  max_patches=a.max_patches, prewarm=not a.no_prewarm, seal=a.seal,
-                 verbose=True)
+                 verbose=True, kv_resident=a.kv_resident)
     pieces = None
     try:
         from serve.grammar import PieceTable

@@ -622,8 +622,9 @@ namespace muse
     // computes them in f64, f32_compat replicates the f32 chain, and
     // dt != F64 replicates the stock materialization chain: f32 inv_freq,
     // f32 freqs, cos/sin rounded to storage at `.to(x.dtype)`.
+    // Rows are positions [first, first + T).
     inline RopeTable build_rope_table(const Config &c, int64_t T, bool f32_compat = false,
-                                      prec::Dtype dt = prec::Dtype::F64)
+                                      prec::Dtype dt = prec::Dtype::F64, int64_t first = 0)
     {
         RopeTable rt;
         const int64_t dim = c.head_dim, half = dim / 2;
@@ -644,7 +645,7 @@ namespace muse
             for (int64_t t = 0; t < T; ++t)
                 for (int64_t j = 0; j < half; ++j)
                 {
-                    float ang = float(t) * inv32[size_t(j)];
+                    float ang = float(first + t) * inv32[size_t(j)];
                     double cv = fmath::cos(double(ang)), sv = fmath::sin(double(ang));
                     if (dt != prec::Dtype::F64)
                     {
@@ -666,7 +667,7 @@ namespace muse
         for (int64_t t = 0; t < T; ++t)
             for (int64_t j = 0; j < half; ++j)
             {
-                double ang = double(t) * inv_freq[size_t(j)];
+                double ang = double(first + t) * inv_freq[size_t(j)];
                 rt.cos[size_t(t * half + j)] = fmath::cos(ang);
                 rt.sin[size_t(t * half + j)] = fmath::sin(ang);
             }

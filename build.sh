@@ -31,4 +31,4 @@ set +u
 source "$oneapi_vars" --force >/dev/null
 set -u
 cmake -B build-gpu -DMUSE_GPU=ON -DCMAKE_CXX_COMPILER=icpx
-cmake --build build-gpu -j"$jobs" --target muse-gpu muse-intel-serve
+cmake --build build-gpu -j"$jobs" --target muse-gpu muse-intel-serve flash-attention-test

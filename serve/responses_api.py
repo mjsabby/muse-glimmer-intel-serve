@@ -16,7 +16,7 @@ import time
 import uuid
 
 from fastapi import Header, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
 
 from serve import chatlib
 
@@ -141,8 +141,10 @@ def _ev(kind: str, payload: dict, seq: list) -> str:
 
 
 def responses_sse(runner, messages, obody, model: str):
+    from serve.server import keepalive, started
     ident = _rid()
     seq = [0]
+    events = started(runner.stream(messages, obody))
     yield _ev("response.created", {"response": {"id": ident, "object": "response",
                                                 "status": "in_progress", "model": model,
                                                 "created_at": _now(), "output": []}}, seq)
@@ -172,9 +174,11 @@ def responses_sse(runner, messages, obody, model: str):
         open_kind = None
         return pieces
 
-    for ev in runner.stream(messages, obody):
+    for ev in events:
         t = ev["type"]
-        if t in ("content", "reasoning"):
+        if t == "progress":
+            yield keepalive(ev)
+        elif t in ("content", "reasoning"):
             if open_kind != t:
                 pre = close()
                 out_index += 1
@@ -226,8 +230,8 @@ def responses_sse(runner, messages, obody, model: str):
     yield _ev("response.completed", {"response": to_response(collected, model, ident)}, seq)
 
 
-def mount_responses(app, runner, auth, run_blocking) -> None:
-    from serve.server import ApiError, _collect
+def mount_responses(app, runner, auth, run_streamed, run_collected) -> None:
+    from serve.server import ApiError
 
     @app.post("/v1/responses")
     async def responses(request: Request, authorization: str | None = Header(None),
@@ -244,10 +248,6 @@ def mount_responses(app, runner, auth, run_blocking) -> None:
         obody["tools"] = to_openai_tools(body)
         model = body.get("model") or runner.model_id
         if body.get("stream"):
-            async def sse():
-                async for piece in run_blocking(
-                        lambda: responses_sse(runner, msgs, obody, model), request):
-                    yield piece
-            return StreamingResponse(sse(), media_type="text/event-stream")
-        out = _collect(runner.stream(msgs, obody))
+            return await run_streamed(lambda: responses_sse(runner, msgs, obody, model), request)
+        out = await run_collected(lambda: runner.stream(msgs, obody), request)
         return JSONResponse(to_response(out, model, _rid()))

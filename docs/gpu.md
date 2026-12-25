@@ -1,6 +1,7 @@
 # The SYCL / oneDNN engine on Intel Arc
 
-`src/gpu/gpu_engine.cpp`, built by `build-gpu/` with icpx, AOT for `bmg-g31`.
+`src/gpu/gpu_engine.cpp` and, for the attention kernel, `src/gpu/flash_attention.cpp`,
+built by `build-gpu/` with icpx, AOT for `bmg-g31`.
 It runs Muse Glimmer 30B across two Arc Pro B70s and is refereed against the
 CPU stack: the f64 oracle defines the model function, `src/bf16exec.hpp` (the
 bf16 twin) defines the deviation band, and this engine is a *candidate* gated
@@ -120,6 +121,43 @@ started collapsing the leading dimension to 1, the GEMMs addressed a stride the
 rest of the kernels no longer used, and decode emitted a stuck token with no
 error. Both are now required parameters.
 
+### The first read of a peer's buffer must not happen under load
+
+`--no-prewarm` on two cards hung the 30B on its first forward, every time, and
+the kernel log had `Timedout job` and a card reset. The core dump showed the
+driver's own memory-move job stuck behind ours on the copy engine. The driver
+maps a peer's buffer the first time it is read, and that takes the copy engine;
+if that first read is a whole block's all-reduce with a layer already queued
+behind it, each waits for the other. `map_peers()` copies one float across every
+link while nothing else is running, and the hang is gone. Prewarm had been hiding
+it by starting with a narrow block.
+
+### A queue that waits on a low-priority copy never runs again
+
+The obvious way to stream KV without disturbing the all-reduce is a second,
+low-priority copy queue, and it measures well right up to the point where a
+kernel on the main queue *depends* on one of its copies: then neither makes
+progress. See [KV cache in system RAM](#kv-cache-in-system-ram---kv-resident).
+
+### A full card hangs instead of failing
+
+`malloc_device` goes on succeeding until some 30 MiB are left, and by then the
+driver no longer has what it needs to run a kernel. The allocation after that does
+throw, but unwinding waits for the queue, and the last few clears in it never
+finish. `dalloc()` asks the driver what is free before every allocation (4 µs) and
+stops 64 MiB short, so running out of VRAM is an error message again. The KV cache
+is placed last, when it is known what is left for it.
+
+### 256 registers are an option of the whole device image
+
+A kernel can ask for the large register file with a property, but ahead-of-time
+compilation ignores that for ESIMD: the flash attention kernel compiled for 128
+registers, spilled 8 KiB per thread, and ran ten times slower with only a warning
+in the build log. The option exists for the device compiler as a whole, and every
+other kernel here is better off with 128 registers and twice the threads. So that
+one file is compiled with `-fno-sycl-rdc`, which finishes its device code on the
+spot with options of its own (see `CMakeLists.txt`).
+
 ## The bf16 conversion helpers are not free
 
 `f2bf()` was a memcpy, a NaN branch and three integer ops; `bf2f()` a shift
@@ -177,7 +215,8 @@ for prefill and decode.
 | q_proj, gate, mlp_gate, mlp_up | rows (output dim) | contiguous slices, no communication |
 | o_proj, mlp_down | columns (input dim) | each shard makes a partial `[H, n]` → all-reduce |
 | lm_head | rows (vocab) | multiplier and softcap are elementwise and commute with the split |
-| norms, embedding | replicated | 13 KB each; a broadcast costs more than the duplicate |
+| norms | replicated | 13 KB each; a broadcast costs more than the duplicate |
+| embedding | one copy, in system RAM | 2.5 GiB, of which a forward wants 13 KiB per token |
 | k_proj, v_proj, KV cache | by KV head when divisible | each shard needs only its GQA groups |
 
 On two shards the 30B stores one KV head per shard and indexes it locally.
@@ -186,8 +225,8 @@ index uses the global query-head offset. Splitting the real model's cache
 halved its size with identical prefill and decode logits at the eight tested
 lengths from 1 to 4099.
 
-The residual stream is replicated on every shard, which is what the replicated
-embedding buys: no broadcast after the lookup, and every replicated op
+The residual stream is replicated on every shard: each looks its tokens up
+itself, in the one table, so there is no broadcast, and every replicated op
 downstream is computed from identical inputs and so stays identical by
 construction. The all-reduce sums in **shard order** on every shard for the same
 reason — the norms that follow are replicated, so a one-ulp disagreement between
@@ -225,14 +264,9 @@ peer path at two points in startup, which is how the bimodality was found.
 
 ### Memory
 
-27.20 GiB of BF16 target weights per card, against 31.89 GiB physical. With
-two shards and a 2048-token chunk:
-
-| context | KV total | per card | fits |
-|---|---:|---:|---|
-| 4 096 | 0.20 GiB | 0.10 | yes |
-| 65 536 | 0.96 GiB | 0.48 | yes |
-| 131 072 | 1.78 GiB | 0.89 | yes |
+24.69 GiB of BF16 target weights per card, against 31.89 GiB physical. What is
+left after the drafter and ~1.1 GiB of scratch holds KV, at 6.5 KiB per position
+per card; [serving.md](serving.md#capacity-and-failing-at-startup) has the table.
 
 For the current [1.5 measurements](../VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s),
 prefill loads eight adjacent token columns together for sandwich RMSNorm,
@@ -318,57 +352,76 @@ which is the `--flash-prefill` tier below.
 The tiled kernel stays the default for the exact tier: bitwise-equivalent,
 marginally better at depth. `MUSE_GPU_ATTN=plain` selects the untiled one.
 
-## `--flash-prefill`: the matrix-engine attention tier
+## Flash attention (`--flash-prefill`, `--flash-decode`)
 
-Opt-in, prefill only, and **a different numerical contract** — which is exactly
-why it is opt-in.
+Opt-in here, on by default in the server, and **a different numerical contract**,
+which is exactly why it is opt-in.
 
 The exact kernel folds keys into the running softmax one at a time; that per-key
 schedule is what reproduces the twin, and it is also what forces a cross-lane
-reduction per (query, key). A matrix engine can only be used if a whole tile of
-scores is produced at once, so this tier takes the max and the sum over a
-**tile** of keys and rescales the output accumulator once per tile instead of
-once per key. Same function, different summation schedule. It cannot be bitwise
-against the eager twin *or* the flash twin and is gated on the logit envelope —
-asserting bitwise here would be asserting something no fused kernel can meet,
-which is the trap the eager/flash twin split already exists to avoid.
+reduction per (query, key). The matrix engines want the scores of 16 keys at
+once, and a decode step, which has one query, has to cut its keys into slices to
+occupy more than 16 of the card's threads. Same function, different summation
+schedule. It cannot be bitwise against the eager twin *or* the flash twin and is
+gated on the logit envelope: asserting bitwise here would be asserting something
+no such kernel can meet, which is the trap the eager/flash twin split already
+exists to avoid.
 
-Structure, per (query tile, key run):
+`src/gpu/flash_attention.cpp` is one ESIMD kernel for every block width, from a
+2048-row chunk to a single decode step. A hardware thread takes 16 queries that
+read the same KV head and holds them in registers, together with their 16 x 128
+accumulators and a 16 x 16 tile of scores, which takes nearly all of its 256
+registers. Then, 16 keys at a time:
 
-1. `S[heads, rows, keys] = Q · Kᵀ` — one batched oneDNN matmul. Every query head
-   in a shard reads the same KV head, so K broadcasts across the batch and all
-   16 heads go in one call. (Startup refuses the tier if a shard would span more
-   than one GQA group.)
-2. a SYCL kernel applies the scale and the causal/window mask, folds the tile
-   into the running `(max, sumexp)`, rescales the accumulator, and emits the
-   bf16 probability tile;
-3. `O += P · V` — a second batched matmul with a `sum` post-op, so the tile
-   folds into the accumulator without a separate add.
+1. `S = Q · Kᵀ` on the matrix engines. K is read by 2D block loads that transpose
+   on the way in, which is precisely the operand layout `dpas` wants, so the cache
+   stays in plain row order;
+2. mask, running maximum, `exp2`, running sum, all in registers;
+3. `O += P · V` on the matrix engines.
 
-Key runs are split at the ring's wrap point: a run that crossed it would leave
-the keys non-contiguous and the GEMM's strides would quietly lie.
+Nothing but K and V is read in between, and nothing is written until the end.
+That is the difference from what it replaced: two oneDNN matmuls with a softmax
+kernel between them moved S and P through the cache four times per tile, and that
+was most of the time. Decode had a third kernel of its own that split the keys but
+never touched the matrix engines.
 
-### Measured, 30B, two cards
+| ps per (head, row, key) | 2048 rows | 16 rows | 1 row |
+|---|---:|---:|---:|
+| before: matmul + softmax + matmul; split-K | 20 | 160 | 405 |
+| **now** | **4.9** | **6.2** | **74** |
 
-| | attention | prefill |
-|---|---:|---:|
-| T=2048 exact | 1.181 s | 856 tok/s |
-| T=2048 **flash** | **0.073 s** (16×) | **1624 tok/s** |
-| T=8192 exact | 10.333 s | 551 tok/s |
-| T=8192 **flash** | **0.513 s** (20×) | **1651 tok/s** |
+One row is bound by memory: 74 ps is the cache going by at 430 GB/s.
 
-Better than the 13× the GEMM-only floor predicted, because the tier skips the
-masked half of the square that the floor measurement included. Attention falls
-from 70% of prefill to 10%, and prefill stops degrading with depth — 1624 tok/s
-at 2048 against 1651 at 8192.
+What to know before touching it:
 
-Envelope against the bf16 twin on the 30B (prefill 128 + 8 decode steps): all 8
-generated tokens identical, argmax equal, top-64 overlap 98.4%, max abs logit
-difference 0.156 — against 0.094 for the exact tier, so the looser schedule
-costs about one extra bf16 ulp.
+* **Slices.** A block of fewer than 1024 threads' worth of queries has its keys
+  cut into slices, merged at the end. How many, and which keys each one takes,
+  follows from the block's shape and position and from nothing else, so a rerun
+  cannot pick differently. They interleave with a period of 32K keys, so that any
+  32K consecutive keys are work for the whole card; contiguous slices would leave
+  most of it idle while a long context streams in from system RAM.
+* **It resumes exactly.** The state (accumulators, maxima, sums, per slice) is
+  f32, saved at the end of a launch and picked up by the next. Cutting the keys
+  into launches differently cannot change a bit, and the tier below rests on it.
+* **P is bf16**, because that is what the matrix engines take: about 1e-3 off the
+  exact attention output, which is then rounded to bf16 anyway. Feeding them the
+  rounding remainder as a second operand brings that to 2e-6. It costs prefill 28%
+  and decode nothing, so decode does it.
+* **Two loads in flight**, not one: with every register spoken for, that is all
+  there is room for, and it was worth 20%. Having each thread prefetch a quarter
+  of the rows that its neighbours need as well was another 8%.
+* **head_dim 128 only.** Other shapes run the exact kernels, with a line on stderr
+  saying so. That is why the gates have `tiny_wide`.
 
-Decode is untouched: it has one query and nothing to batch, so it keeps the
-exact kernel and the exact contract.
+`flash-attention-test` holds the kernel against a float64 softmax on random data
+over 32 shapes, windows, wrapped rings and split launches, with every row a query
+must not see filled with huge values; `--bench` prints the table above by shape.
+
+On the 30B, against the engine before it: 5% more prefill with an empty cache and
+54% more behind 60 000 tokens, and decode that hardly depends on depth any more
+([table](../VERIFICATION.md#the-whole-1048576-token-context)). Against the exact
+kernels, after 40 001 tokens of real text: same argmax, mean logit difference 0.046
+(the tier it replaced: 0.058), and 16.7 s of prefill instead of 155.
 
 ## DFlash drafter
 
@@ -617,20 +670,16 @@ Three changes close it:
    length" to `log2(chunk)`. Below the arithmetic-intensity knee it is nearly
    free: a 20-row chunk and a 64-row chunk stream the same weights, which is
    the whole cost at that width.
-2. **`--flash-prefill` tiles are fixed-shape.** Query rows are bucketed the
-   same way; key runs are always a full `FBK`-aligned tile, with the ring
-   capacity rounded up to a whole number of tiles so an aligned read never
-   crosses the wrap point. Out-of-range keys were already masked to `-inf` by
-   the softmax, so their `P` entries are exactly 0 and their `V` rows
-   contribute nothing — the padding is arithmetically inert. Measured cost at
-   3001 tokens: 1541.8 vs 1546.2 tok/s, i.e. nothing.
-3. **`prewarm()`** then drives every one of those shapes at the deepest
-   position the engine was built for — each width bucket at `max_seq`, the
-   shallow first-chunk case, a one-token decode at depth, every drafter context
-   bucket, a speculative verification block, and the tower at its bound patch
-   count — before the seal is armed. It costs 1.4 s at 8192 on the 30B and it
-   *speeds prefill up* (1546 vs 1446 tok/s), because the primitive-build cost
-   moves to startup where it belongs.
+2. **Flash attention builds nothing at run time.** Its tiles used to be matmuls
+   too, one primitive per tile shape. The kernel is compiled ahead of time and
+   takes any number of rows and keys.
+3. **`prewarm()`** then drives every one of those shapes: each width bucket, the
+   first chunk of a context and the last one it can hold, a one-token decode at
+   the very end, every drafter context bucket, a speculative verification block,
+   and the tower at its bound patch count, before the seal is armed. No shape
+   depends on depth, so only the widest block goes all the way. It *speeds prefill
+   up* (1546 vs 1446 tok/s when it was introduced), because the primitive-build
+   cost moves to startup where it belongs.
 
 `--seal-probe` is the check, and it has to run inside one process (a fresh one
 reloads 55 GiB and re-warms everything, which is exactly what it would have to
@@ -664,12 +713,15 @@ What is already saving VRAM:
   chunk` rows, not `max_seq` — their cache is independent of context length.
   Only the 13 global layers grow, by 512 bytes per layer per token per card
   with two shards.
-* **No S-sized attention scratch on the text path.** The exact kernels carry the
-  online softmax in registers, so there is no per-work-group score buffer and
-  therefore no SLM-bound context ceiling. (gemma4 hit exactly that: their global
-  attention keeps all `S` scores in 128 KiB of SLM and aborts past ~32 K. The
-  `--flash-prefill` tier does materialize a tile, but a bounded one — `FBQ x
-  FBK`, not `S`.)
+* **No S-sized attention scratch on the text path.** The kernels carry the online
+  softmax in registers, so there is no per-work-group score buffer and therefore
+  no SLM-bound context ceiling. (gemma4 hit exactly that: their global attention
+  keeps all `S` scores in 128 KiB of SLM and aborts past ~32 K.)
+* **One embedding table, in system RAM.** 2.5 GiB per card was 410 000 positions
+  of KV cache, spent on 1 ms per prefill block. Every card reads the one pinned
+  copy directly. The RoPE tables stay on the host as well, and each forward
+  uploads the rows it is about to use: 512 bytes a token, instead of 512 MiB per
+  card at 1M.
 * **`--vision cpu`.** The tower is ~1.86 GiB/card once sharded. Running it on
   the CPU keeps that out of VRAM entirely, and the CPU path is the
   bitwise-gated one:
@@ -691,6 +743,83 @@ assumed:
   not be worth much anyway: 2 KV heads make the cache tiny to begin with.
 * **oneDNN Q8 matmul.** See the Q8 section — grouped scales are unsupported in
   this build.
+
+## KV cache in system RAM (`--kv-resident`)
+
+Only the 13 global layers' cache grows with context: 6.5 KiB per position per
+card, so 6.5 GiB at 1 048 576. A BF16 target with a Q8 drafter leaves 4. So each
+global layer keeps its first positions in VRAM and the rest in pinned system RAM,
+and attention reads the rest through a small ring in VRAM.
+
+| `--kv-resident` | |
+|---|---|
+| `vram` | all of it on the cards, or refuse to start (`muse-gpu`'s default) |
+| `auto` | what fits beside everything else, the rest in RAM (the server's default) |
+| `host` | everything in RAM but for a few rows |
+| `N` | the first N positions on the cards |
+
+The idea and the flag are [basalt](https://github.com/jesdga95/basalt)'s, which
+spills whole layers and stages each through a buffer the size of a layer. Here it
+is by *position*: a conversation that ends before the boundary never touches the
+bus, whatever `--max-seq` is, and past it only the rows past it do.
+
+**Placement cannot change an answer.** Not "within tolerance": the attention kernel
+visits the same keys in the same slices and resumes from one launch to the next
+exactly, so any placement is bit-identical to any other. `run_gpu_gates.sh` checks
+that over units, rings, chunk widths, shards and speculation on the tiny model, and
+the 30B was checked with a 40 001-token prompt, 20 speculative rounds and 12
+decode steps: same logits, bit for bit, with 100%, 75% and 0.6% of the cache on
+the cards.
+
+### One copy engine
+
+PCIe 5.0 x8 moves 28 GB/s to each card, both at once, and a global layer comes
+round every four, so the obvious plan is to copy the next one's rows in while the
+three sliding layers between them compute. The trap is that a card has **one copy
+engine** and the all-reduce needs it 104 times per forward:
+
+| how the KV stream is submitted | cost to an all-reduce |
+|---|---|
+| a second queue | +340 µs each: the engine time-slices, and a 22 ms forward took 57 |
+| a second, low-priority queue | none, until a kernel waits on it; then the card hangs |
+| **the same queue, as much as fits before the next all-reduce** | none |
+| the same queue, 20% more than fits | +20 to 110 µs |
+
+So the all-reduce and the stream share one in-order queue, and behind each
+all-reduce go only as many bytes as will be gone before the next. `pace_stream()`
+times the bus and a few forwards at startup to know how many that is. When a
+forward needs more than that way of working can carry, the bus sets its pace
+anyway, and every gap is filled to the brim: what an all-reduce then loses, the
+next global layer does not wait.
+
+New rows are the other direction. A kernel computes them into the ring and another
+writes them home, because the driver may perform a small `memcpy` on the host and
+block the submitting thread for it.
+
+The ring is 160 MiB, in units of 8192 rows (4 MiB of K and V). It has to hold what
+the bus delivers while nothing is consuming, which for a verification block is
+about 39 units. With 32 the bus stood still for part of every cycle, and
+verification at 1M took 165 ms instead of 155.
+
+### What it costs
+
+[VERIFICATION.md](../VERIFICATION.md#the-whole-1048576-token-context) has speeds by
+depth. Up to the boundary, 642 048 positions for a BF16 target with a Q8 drafter,
+only the attention itself grows: decode goes from 18.2 to 17.3 tok/s. Past it,
+prefill still computes for longer than it waits, and decode and verification do the
+reverse: at 1 040 000 a step needs 2.5 GiB per card from system RAM, 95 ms at 28
+GB/s, and takes 105. That is also why speculation matters more out there. A
+verification block of 16 takes 112 ms, because it reads the same rows as one token.
+
+### Rewinding
+
+The sliding layers' rings and the drafter's taps last for `chunk` more tokens and
+are then overwritten, while the global layers keep every row. Going back further
+used to mean the whole prompt again, and at 1M that is a quarter of an hour
+because an answer ran past 2048 tokens. `save_rings()` copies what would be lost,
+0.2 GiB, to system RAM in a few milliseconds, and `load_rings()` puts it back.
+`Engine.mark()` in `serve/engine.py` decides where:
+[serving.md](serving.md#cross-turn-prefix-reuse).
 
 ## How much context fits (historical 1.0 runs, before KV sharding)
 
@@ -762,48 +891,44 @@ sub-groups — 16 of ~256 Xe-cores — and each walks the whole key range serial
 Cost is linear in context and the card is idle. Measured as **72-82% of decode
 time** past 2 K.
 
-`--flash-decode` splits the key range across work-groups, each producing a
-partial `(max, sumexp, accumulator)`, then merges them. Parallelism goes from 16
-to 16 × splits:
+`--flash-decode` splits the key range across threads, each producing a partial
+`(max, sumexp, accumulator)`, then merges them. The history, on 1.0:
 
-| context | exact | `--flash-decode` | + 64-key slices |
+| context | exact | split-K | + 64-key slices |
 |---|---:|---:|---:|
 | 2 048 | 4.48 tok/s | 10.27 | **15.80** |
 | 4 096 | — | 10.22 | **15.71** |
 | 8 192 | 2.89 | 10.19 | — |
 | 16 384 | 1.95 | 10.02 | **14.85** |
-| 32 768 | — | 9.05 | — |
 | 65 536 | — | 7.53 | **12.79** |
-| 131 072 | — | 5.67 | — |
-
-Decode goes from degrading linearly to **flat out to 16 K**.
 
 The third column is a later correction, and it is worth the retelling because
 the first version looked finished. One sub-group runs one slice, so the slice
 width *is* the occupancy: at 16 query heads a 512-key slice gives 8 slices and
-128 work-groups of 32 lanes — about 6% of the card, with a dependent chain
-(load, dot, sub-group reduce, exp, fma) per key and nothing to hide its latency
-behind. "Flat" was flat at the wrong level. Cutting the slice to 64 keys is
-+48-70% across every depth, and it is why the head-to-head in
-[comparison.md](comparison.md) went from 0.62x of llama.cpp's decode at depth to
-0.93-0.98x. Past ~256 slices the merge kernel — one work-group per head, walking
-the partials serially — starts taking it back, which is where the cap comes
-from. `MUSE_GPU_FD_SPLITS` and `MUSE_GPU_FD_KPS` override both. It is the same
-class of contract as `--flash-prefill` — reordering the softmax rescalings is a
-different schedule of the same function — so it is envelope-gated, not bitwise,
-and therefore opt-in. It produced identical tokens to the exact path on the test
-prompts.
+128 work-groups, about 6% of the card. "Flat" was flat at the wrong level.
 
-The split count is chosen from the context length alone, never from a runtime
-measurement, so a rerun cannot pick differently.
+What was still wrong with it only showed further out, and none of it was
+bandwidth:
+
+* `(j + u) % cap` per key. Xe has no integer divide, and that was *half* of decode
+  attention at any depth. The exact prefill kernel had made the same mistake once.
+* A slice kept growing past 16K of context, and a launch can never be shorter than
+  its longest slice.
+* With more slices than threads, running head by head instead of slice by slice
+  means no two heads ever share a cache line.
+
+Decode now runs the same kernel as everything else ([above](#flash-attention---flash-prefill---flash-decode)),
+which reads the keys once for all 16 heads, and the falling-off is gone: 18.2
+tok/s at 2048 and 17.5 at 524 288. It runs from the first token on, too. The exact
+kernel used to take everything below 1024 tokens of context, where it is already
+down to 12.2 tok/s.
 
 ## Are the matrix engines actually used?
 
 Yes. oneDNN reports `jit:gemm:any` for the prefill shapes, which names the
 dispatcher rather than the kernel — but **173 TFLOP/s bf16** is not reachable
 without XMX/DPAS (the vector ALUs would give roughly 20-40), so the systolic
-path is what runs. The `--flash-prefill` tier puts attention's `Q·Kᵀ` and `P·V`
-on the same engines, which is where its 16-20x comes from.
+path is what runs. Flash attention puts `Q·Kᵀ` and `P·V` on the same engines.
 
 ## Q8_0 weight tier (`--q8`)
 
@@ -886,15 +1011,18 @@ slice is 16 wide. The 30B's slices are 2048 and 9984, both fine.
 | rerun bit-identical | determinism |
 | shards 2: 1 card == 2 cards, prefill **and decode** | tensor-parallel placement is not arithmetic |
 | 2-card rerun bit-identical | the all-reduce is order-fixed |
-| flash tier inside the twin's envelope | the looser tier is still the same function |
+| flash kernel vs a float64 softmax, 32 shapes | windows, wrapped rings, idle lanes, resuming: where a logit gate would not see it |
+| flash tier no further from the f64 oracle than 1.5x the exact tier | the looser tier is still the same function, prefilled and decoded |
 | flash tier differs from the exact tier | the tier is actually active |
 | flash tier rerun + 1 card == 2 cards, bitwise | looser numerics, not sloppy ones |
+| KV in system RAM == KV in VRAM, bitwise, six ways | placement is not arithmetic |
+| the exact tiers refuse a split cache | they cannot read it, and must not read zeros |
+| rewinding past the rings == never having gone on, bitwise | the copies the server's prefix reuse returns to |
 | drafter proposals == the f64 oracle's | the drafter's four inverted conventions |
 | q8 drafter (int8 DPAS) proposals == the f64 oracle's | quantized activations are still the same function |
 | drafter: 1 card == 2 cards | the drafter shards like the target |
 | spec sequence == the f64 oracle's | the accept rule and the cache rollback |
 | spec loop rerun deterministic | oneDNN's atomic split-K, which a single-forward gate cannot see |
-| flash-decode inside the exact path's envelope + rerun bitwise | split-K is a schedule, not a different function |
 | vision features within the twin's own deviation of the oracle | the tower, judged against bf16 rather than against zero |
 | q8 argmax + top-k vs the f64 oracle | a separate accuracy tier, gated on its own terms |
 | q8 chunk-invariant + rerun bitwise | decode and prefill agree inside the tier |

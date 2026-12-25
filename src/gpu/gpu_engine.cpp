@@ -29,6 +29,7 @@
 
 #include "bf16exec.hpp"
 #include "dflash.hpp"
+#include "gpu/flash_attention.h"
 #include "vision.hpp"
 #include "muse_glimmer.hpp"
 
@@ -47,6 +48,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <execinfo.h> // backtrace() for the post-load allocation seal
 #include <stdexcept>
@@ -114,6 +116,9 @@ namespace muse::gpu
         constexpr int SG = 32; // sub-group width used by every reduction kernel
 
         [[noreturn]] void die(const std::string &m) { throw std::runtime_error("gpu: " + m); }
+
+        // Free VRAM is only reported if this is set before the driver starts.
+        void want_sysman() { setenv("ZES_ENABLE_SYSMAN", "1", 0); }
 
         // --------------------------------------------------------- device side
 
@@ -188,7 +193,6 @@ namespace muse::gpu
             float *gf = nullptr, *of = nullptr, *g1 = nullptr, *u1 = nullptr;
             uint16_t *xb = nullptr, *qb = nullptr, *kb = nullptr, *ob = nullptr, *g1b = nullptr;
             float *logits = nullptr;
-            float *rope_cos = nullptr, *rope_sin = nullptr;
             int32_t *ids = nullptr;
             uint16_t *pack = nullptr; // one packed activation column, for k_gemv1
             float *xfer = nullptr;    // contiguous [H, n] staging, for --trace-dir
@@ -200,13 +204,14 @@ namespace muse::gpu
             uint16_t *deq = nullptr; // Q8 prefill: one weight expanded to bf16
             int8_t *aq = nullptr;    // int8 DPAS: quantized activations
             float *ad = nullptr;     // int8 DPAS: activation scales [block][rows]
-            float *pm = nullptr, *pl = nullptr, *pa = nullptr; // split-K decode partials
-            // --flash-prefill tier scratch (allocated only for that tier)
-            float *fs = nullptr;    // S tile [heads, FBQ, FBK] f32
-            uint16_t *fp = nullptr; // P tile [heads, FBQ, FBK] bf16
-            float *foacc = nullptr; // O accumulator [heads, FBQ, D] f32
-            float *fm = nullptr;    // running row max  [heads, FBQ]
-            float *fl = nullptr;    // running row sumexp [heads, FBQ]
+            flash::State fs{};       // flash attention: the softmax so far, per slice
+            // System-RAM tier: rows past the resident prefix come in through a
+            // ring of fixed-size units, by way of the card's copy queue. `sent`
+            // and `done` count units across the whole forward.
+            std::optional<sycl::queue> cq;
+            uint16_t *rk = nullptr, *rv = nullptr;
+            std::vector<sycl::event> filled, freed;
+            int64_t sent = 0, done = 0;
             // Each shard saves only the columns its DFlash encoder consumes.
             std::vector<uint16_t *> taps;
         };
@@ -230,6 +235,10 @@ namespace muse::gpu
             std::vector<QW> q, gate, mlp_gate, mlp_up;     // row-sharded
             std::vector<QW> o, mlp_down;                   // col-sharded
             int64_t cap = 0;
+            // A global layer's rows from `res` on live in pinned system RAM,
+            // hk/hv[row - res], and kc/vc hold only the first `res`.
+            std::vector<uint16_t *> hk, hv;
+            int64_t res = INT64_MAX;
         };
 
         struct DConv
@@ -417,13 +426,15 @@ namespace muse::gpu
             });
         }
 
-        // embedding gather: table is [V, H] row-major, out is dim-major f32
+        // embedding gather: table is [V, H] row-major, out is dim-major f32.
+        // The table is in system RAM, so walk it a row at a time: adjacent lanes
+        // then share a cache line instead of each fetching one over the bus.
         void k_embed(sycl::queue &q, const uint16_t *table, const int32_t *ids, float *out,
                      int64_t n, int64_t H, int64_t ld)
         {
             q.submit([&](sycl::handler &h) {
-                h.parallel_for(sycl::range<2>(size_t(H), size_t(n)), [=](sycl::id<2> id) {
-                    const int64_t i = int64_t(id[0]), t = int64_t(id[1]);
+                h.parallel_for(sycl::range<2>(size_t(n), size_t(H)), [=](sycl::id<2> id) {
+                    const int64_t t = int64_t(id[0]), i = int64_t(id[1]);
                     out[i * ld + t] = bf2f(table[int64_t(ids[t]) * H + i]);
                 });
             });
@@ -495,6 +506,17 @@ namespace muse::gpu
             });
         }
 
+        // Copy `bytes` (a multiple of 16) from VRAM to pinned system RAM with a
+        // kernel: 22 GB/s, and it leaves the copy engine to the KV stream. A
+        // memcpy() this small would also make the driver do it on the host,
+        // blocking the submitting thread until the card catches up.
+        void k_send_home(sycl::queue &q, const uint16_t *src, uint16_t *host, size_t bytes)
+        {
+            const auto *from = reinterpret_cast<const sycl::vec<uint32_t, 4> *>(src);
+            auto *to = reinterpret_cast<sycl::vec<uint32_t, 4> *>(host);
+            q.parallel_for(sycl::range<1>(bytes / 16), [=](sycl::id<1> i) { to[i] = from[i]; });
+        }
+
         // Flash-style attention: S and P never materialize at BF16, matching
         // `--attn flash` and the twin's online-softmax loop. One sub-group per
         // (token, query head); each lane carries head_dim/SG accumulators.
@@ -541,9 +563,9 @@ namespace muse::gpu
                         }
 
                         float mx = -INFINITY, sum = 0.f;
-                        for (int64_t j = lo; j <= qpos; ++j)
+                        int64_t slot = lo % cap;
+                        for (int64_t j = lo; j <= qpos; ++j, slot = slot + 1 < cap ? slot + 1 : 0)
                         {
-                            const int64_t slot = j % cap;
                             const uint16_t *kp = kc + slot * KD + g * D;
                             float part = 0.f;
                             #pragma unroll
@@ -1570,401 +1592,6 @@ namespace muse::gpu
             });
         }
 
-        // ---------------------------------------------------------- flash tier
-        //
-        // The kernels below belong to the OPT-IN --flash-prefill tier, whose
-        // numerics are deliberately NOT the twin's. See attention_flash().
-
-        // One tile's softmax step. Reads the raw q.k tile the matrix engine
-        // produced, applies the scale and the causal/window mask, folds the
-        // tile into the running (max, sumexp), rescales the output accumulator,
-        // and emits the bf16 probability tile the second GEMM consumes.
-        //
-        // One sub-group per (head, query row).
-        void k_flash_softmax(sycl::queue &q, float *S, uint16_t *P, float *Oacc, float *mrow,
-                             float *lrow, int64_t nh, int64_t rows, int64_t mk, int64_t FBQ,
-                             int64_t FBK, int64_t D, int64_t t0, int64_t j0, int64_t pos0,
-                             int64_t window, float scaling)
-        {
-            const int64_t total = nh * rows;
-            q.submit([&](sycl::handler &h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(size_t(total) * SG, SG),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                        const int64_t gid = int64_t(it.get_group(0));
-                        const int64_t r = gid % rows, hh = gid / rows;
-                        auto sg = it.get_sub_group();
-                        const int lane = int(sg.get_local_id()[0]);
-
-                        const int64_t qpos = pos0 + t0 + r;
-                        const int64_t lo = window > 0 ? sycl::max<int64_t>(0, qpos - window + 1) : 0;
-                        float *srow = S + (hh * FBQ + r) * FBK;
-
-                        // running max over the unmasked entries of this tile
-                        float lm = -INFINITY;
-                        for (int64_t k = lane; k < mk; k += SG)
-                        {
-                            const int64_t j = j0 + k;
-                            const float v =
-                                (j > qpos || j < lo) ? -INFINITY : srow[k] * scaling;
-                            srow[k] = v;
-                            lm = sycl::max(lm, v);
-                        }
-                        lm = sycl::reduce_over_group(sg, lm, sycl::maximum<float>());
-
-                        const float m_old = mrow[hh * FBQ + r];
-                        const float m2 = sycl::max(m_old, lm);
-                        // both -inf means this row saw nothing yet and nothing
-                        // now; leave the accumulator alone rather than make NaN
-                        const float corr = (m2 == -INFINITY) ? 1.0f : sycl::exp(m_old - m2);
-
-                        float lsum = 0.f;
-                        for (int64_t k = lane; k < mk; k += SG)
-                        {
-                            const float v = srow[k];
-                            const float e = (v == -INFINITY) ? 0.f : sycl::exp(v - m2);
-                            P[(hh * FBQ + r) * FBK + k] = f2bf(e);
-                            lsum += e;
-                        }
-                        lsum = sycl::reduce_over_group(sg, lsum, sycl::plus<float>());
-
-                        // rescale the accumulator by the max correction before
-                        // the next GEMM accumulates into it
-                        float *o = Oacc + (hh * FBQ + r) * D;
-                        for (int64_t i = lane; i < D; i += SG)
-                            o[i] *= corr;
-
-                        if (lane == 0)
-                        {
-                            mrow[hh * FBQ + r] = m2;
-                            lrow[hh * FBQ + r] = lrow[hh * FBQ + r] * corr + lsum;
-                        }
-                    });
-            });
-        }
-
-        // Normalize by the running sumexp and scatter into the engine's
-        // dim-major activation layout.
-        void k_flash_finish(sycl::queue &q, const float *Oacc, const float *lrow, float *out,
-                            int64_t nh, int64_t rows, int64_t FBQ, int64_t D, int64_t ld,
-                            int64_t t0)
-        {
-            q.parallel_for(sycl::range<3>(size_t(nh), size_t(rows), size_t(D)),
-                           [=](sycl::id<3> id) {
-                               const int64_t hh = int64_t(id[0]), r = int64_t(id[1]),
-                                             i = int64_t(id[2]);
-                               const float inv = 1.0f / lrow[hh * FBQ + r];
-                               out[(hh * D + i) * ld + (t0 + r)] =
-                                   Oacc[(hh * FBQ + r) * D + i] * inv;
-                           });
-        }
-
-        void k_fill(sycl::queue &q, float *p, int64_t n, float v)
-        {
-            q.parallel_for(sycl::range<1>(size_t(n)), [=](sycl::id<1> i) { p[i] = v; });
-        }
-
-        // ------------------------------------------------- flash decode (split-K)
-        //
-        // At decode there is ONE query, so the exact kernel launches nqs
-        // sub-groups -- 16 of ~256 Xe-cores -- and each walks the whole key
-        // range serially. Cost is linear in context and the card is idle:
-        // measured 72-82% of decode time past 2K context, and decode falling
-        // from 14.8 tok/s at 128 tokens to 1.9 at 16K.
-        //
-        // Split-K fixes the parallelism: each work-group takes a slice of the
-        // keys and produces a partial (max, sumexp, accumulator); a second pass
-        // merges the slices. That is a DIFFERENT summation schedule from the
-        // sequential recurrence -- the rescalings happen in a different order --
-        // so like --flash-prefill it is a looser contract, gated on the
-        // envelope rather than bitwise. Hence opt-in.
-        // Split-K decode attention, HPG query heads per work-group.
-        //
-        // The GQA ratio here is 16:1 — every query head in a shard reads the
-        // SAME KV head — and the one-head-per-work-group version therefore
-        // streamed the key/value cache once per head. At 65 536 context that
-        // is 954 MB of KV re-read 16 times per token, 15 GB, which is 34 ms
-        // against a decode step of 61 ms even before the weights are counted.
-        // (L2 was catching about half of it, hence ~16 ms measured.)
-        //
-        // Loading K and V once per work-group and running HPG heads against
-        // them in registers cuts that by HPG. The cost is HPG sub-group
-        // reductions per key instead of one, so HPG is a compile-time
-        // parameter and the dispatch picks the measured best: too large and
-        // the per-head (max, sum, acc[na]) state plus the q vectors spill.
-        template <int HPG>
-        void k_attn_decode_split_g(sycl::queue &q, const uint16_t *qb, const uint16_t *kc,
-                                   const uint16_t *vc, float *pm, float *pl, float *pa,
-                                   int64_t nq, int64_t D, int64_t KD, int64_t ld, int64_t pos0,
-                                   int64_t groups, int64_t cap, int64_t window, float scaling,
-                                   int64_t head0, int64_t nsplit)
-        {
-            const int64_t hgroups = nq / HPG;
-            q.submit([&](sycl::handler &h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(size_t(hgroups * nsplit) * SG, SG),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                        const int64_t gid = int64_t(it.get_group(0));
-                        const int64_t sp = gid % nsplit, hg = gid / nsplit;
-                        const int64_t h0 = hg * HPG;
-                        auto sg = it.get_sub_group();
-                        const int lane = int(sg.get_local_id()[0]);
-
-                        const int64_t qpos = pos0, g = (head0 + h0) / groups;
-                        const int64_t lo = window > 0 ? sycl::max<int64_t>(0, qpos - window + 1) : 0;
-                        const int64_t total = qpos - lo + 1;
-                        const int64_t per = (total + nsplit - 1) / nsplit;
-                        const int64_t j0 = lo + sp * per;
-                        const int64_t j1 = sycl::min<int64_t>(qpos, j0 + per - 1);
-
-                        constexpr int MAXACC = 8;
-                        float acc[HPG][MAXACC], qv[HPG][MAXACC];
-                        float mx[HPG], sum[HPG];
-                        int na = 0;
-                        for (int64_t i = lane; i < D; i += SG, ++na)
-                        {
-#pragma unroll
-                            for (int u = 0; u < HPG; ++u)
-                            {
-                                acc[u][na] = 0.f;
-                                qv[u][na] = bf2f(qb[((h0 + u) * D + i) * ld]);
-                            }
-                        }
-#pragma unroll
-                        for (int u = 0; u < HPG; ++u)
-                        {
-                            mx[u] = -INFINITY;
-                            sum[u] = 0.f;
-                        }
-                        for (int64_t j = j0; j <= j1; ++j)
-                        {
-                            const int64_t slot = j % cap;
-                            const uint16_t *kp = kc + slot * KD + g * D;
-                            // K once, HPG dots
-                            float kv[MAXACC];
-                            for (int a = 0, i = lane; a < na; ++a, i += SG)
-                                kv[a] = bf2f(kp[i]);
-                            float e[HPG], corr[HPG];
-#pragma unroll
-                            for (int u = 0; u < HPG; ++u)
-                            {
-                                float part = 0.f;
-                                for (int a = 0; a < na; ++a)
-                                    part += qv[u][a] * kv[a];
-                                const float sc =
-                                    sycl::reduce_over_group(sg, part, sycl::plus<float>()) *
-                                    scaling;
-                                const float m2 = sycl::max(mx[u], sc);
-                                corr[u] = sycl::exp(mx[u] - m2);
-                                e[u] = sycl::exp(sc - m2);
-                                sum[u] = sum[u] * corr[u] + e[u];
-                                mx[u] = m2;
-                            }
-                            const uint16_t *vp = vc + slot * KD + g * D;
-                            float vv[MAXACC];
-                            for (int a = 0, i = lane; a < na; ++a, i += SG)
-                                vv[a] = bf2f(vp[i]);
-#pragma unroll
-                            for (int u = 0; u < HPG; ++u)
-                                for (int a = 0; a < na; ++a)
-                                    acc[u][a] = acc[u][a] * corr[u] + e[u] * vv[a];
-                        }
-#pragma unroll
-                        for (int u = 0; u < HPG; ++u)
-                        {
-                            const int64_t base = ((h0 + u) * nsplit + sp);
-                            if (lane == 0)
-                            {
-                                pm[base] = (j0 > j1) ? -INFINITY : mx[u];
-                                pl[base] = (j0 > j1) ? 0.f : sum[u];
-                            }
-                            for (int a = 0, i = lane; a < na; ++a, i += SG)
-                                pa[base * D + i] = acc[u][a];
-                        }
-                    });
-            });
-        }
-
-        template <int KPI, int NA, bool PART>
-        void k_attn_decode_split(sycl::queue &q, const uint16_t *qb, const uint16_t *kc,
-                                 const uint16_t *vc, float *pm, float *pl, float *pa,
-                                 int64_t nq, int64_t D, int64_t KD, int64_t ld, int64_t pos0,
-                                 int64_t groups, int64_t cap, int64_t window, float scaling,
-                                 int64_t head0, int64_t nsplit)
-        {
-            q.submit([&](sycl::handler &h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(size_t(nq * nsplit) * SG, SG),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                        const int64_t gid = int64_t(it.get_group(0));
-                        const int64_t sp = gid % nsplit, hh = gid / nsplit;
-                        auto sg = it.get_sub_group();
-                        const int lane = int(sg.get_local_id()[0]);
-
-                        const int64_t qpos = pos0, g = (head0 + hh) / groups;
-                        const int64_t lo = window > 0 ? sycl::max<int64_t>(0, qpos - window + 1) : 0;
-                        const int64_t total = qpos - lo + 1;
-                        const int64_t per = (total + nsplit - 1) / nsplit;
-                        const int64_t j0 = lo + sp * per;
-                        const int64_t j1 = sycl::min<int64_t>(qpos, j0 + per - 1);
-
-                        // NA = head_dim / SG as a COMPILE-TIME constant. It used
-                        // to be a runtime `na`, which is the same arithmetic and
-                        // a different kernel: an array indexed by a
-                        // runtime-bounded loop cannot live in registers, so
-                        // every accumulator and every q element went to private
-                        // memory and each key paid a round trip to it. Fixing
-                        // the bound is worth more than any of the scheduling
-                        // changes tried around it.
-                        // PART: head_dim below the sub-group width (the tiny
-                        // models). Spare lanes hold a zero query and read
-                        // element 0, contributing nothing and never indexing
-                        // past the row.
-                        const bool on = !PART || lane < D;
-                        const int64_t li = on ? lane : 0;
-                        float acc[NA], qv[NA];
-#pragma unroll
-                        for (int a = 0; a < NA; ++a)
-                        {
-                            acc[a] = 0.f;
-                            qv[a] = on ? bf2f(qb[(hh * D + (li + a * SG)) * ld]) : 0.f;
-                        }
-                        const int na = NA;
-                        (void)na;
-                        float mx = -INFINITY, sum = 0.f;
-                        // KPI keys per iteration. One key at a time is a fully
-                        // dependent chain — load, dot, sub-group reduce, exp,
-                        // rescale — and the reduce alone is five shuffle steps
-                        // of pure latency with nothing behind it. Issuing KPI
-                        // independent dots and KPI independent reductions lets
-                        // them pipeline; the softmax update stays strictly per
-                        // key, so the arithmetic is unchanged.
-                        int64_t j = j0;
-                        for (; j + KPI - 1 <= j1; j += KPI)
-                        {
-                            float part[KPI];
-                            const uint16_t *kp[KPI], *vp[KPI];
-#pragma unroll
-                            for (int u = 0; u < KPI; ++u)
-                            {
-                                const int64_t slot = (j + u) % cap;
-                                kp[u] = kc + slot * KD + g * D;
-                                vp[u] = vc + slot * KD + g * D;
-                                part[u] = 0.f;
-                            }
-#pragma unroll
-                            for (int u = 0; u < KPI; ++u)
-#pragma unroll
-                                for (int a = 0; a < NA; ++a)
-                                    part[u] += qv[a] * bf2f(kp[u][li + a * SG]);
-#pragma unroll
-                            for (int u = 0; u < KPI; ++u)
-                                part[u] =
-                                    sycl::reduce_over_group(sg, part[u], sycl::plus<float>()) *
-                                    scaling;
-#pragma unroll
-                            for (int u = 0; u < KPI; ++u)
-                            {
-                                const float m2 = sycl::max(mx, part[u]);
-                                const float corr = sycl::exp(mx - m2);
-                                const float e = sycl::exp(part[u] - m2);
-                                sum = sum * corr + e;
-#pragma unroll
-                                for (int a = 0; a < NA; ++a)
-                                    acc[a] = acc[a] * corr + e * bf2f(vp[u][li + a * SG]);
-                                mx = m2;
-                            }
-                        }
-                        for (; j <= j1; ++j)
-                        {
-                            const int64_t slot = j % cap;
-                            const uint16_t *kp = kc + slot * KD + g * D;
-                            float part = 0.f;
-#pragma unroll
-                            for (int a = 0; a < NA; ++a)
-                                part += qv[a] * bf2f(kp[li + a * SG]);
-                            const float sc =
-                                sycl::reduce_over_group(sg, part, sycl::plus<float>()) * scaling;
-                            const float m2 = sycl::max(mx, sc);
-                            const float corr = sycl::exp(mx - m2);
-                            const float e = sycl::exp(sc - m2);
-                            sum = sum * corr + e;
-                            const uint16_t *vp = vc + slot * KD + g * D;
-#pragma unroll
-                            for (int a = 0; a < NA; ++a)
-                                acc[a] = acc[a] * corr + e * bf2f(vp[li + a * SG]);
-                            mx = m2;
-                        }
-                        const int64_t base = (hh * nsplit + sp);
-                        if (lane == 0)
-                        {
-                            pm[base] = (j0 > j1) ? -INFINITY : mx;
-                            pl[base] = (j0 > j1) ? 0.f : sum;
-                        }
-                        if (on)
-#pragma unroll
-                            for (int a = 0; a < NA; ++a)
-                                pa[base * D + li + a * SG] = acc[a];
-                    });
-            });
-        }
-
-        // merge the slices in split order and normalize
-        template <int NA>
-        void k_attn_decode_combine_na(sycl::queue &q, const float *pm, const float *pl,
-                                   const float *pa, float *out, int64_t nq, int64_t D,
-                                   int64_t ld, int64_t nsplit)
-        {
-            q.submit([&](sycl::handler &h) {
-                h.parallel_for(
-                    sycl::nd_range<1>(size_t(nq) * SG, SG),
-                    [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
-                        const int64_t hh = int64_t(it.get_group(0));
-                        auto sg = it.get_sub_group();
-                        const int lane = int(sg.get_local_id()[0]);
-                        // Compile-time NA for the same reason as the split
-                        // kernel: a runtime-bounded array is private memory.
-                        const bool on = lane < D;
-                        const int64_t li = on ? lane : 0;
-                        float acc[NA];
-#pragma unroll
-                        for (int a = 0; a < NA; ++a)
-                            acc[a] = 0.f;
-                        float mx = -INFINITY, sum = 0.f;
-                        for (int64_t sp = 0; sp < nsplit; ++sp)
-                        {
-                            const int64_t base = hh * nsplit + sp;
-                            const float m2 = sycl::max(mx, pm[base]);
-                            if (m2 == -INFINITY)
-                                continue;
-                            const float c0 = sycl::exp(mx - m2);
-                            const float c1 = sycl::exp(pm[base] - m2);
-                            sum = sum * c0 + pl[base] * c1;
-                            #pragma unroll
-                            for (int a = 0; a < NA; ++a)
-                                acc[a] = acc[a] * c0 + pa[base * D + li + a * SG] * c1;
-                            mx = m2;
-                        }
-                        const float inv = 1.0f / sum;
-                        #pragma unroll
-                        for (int a = 0; a < NA; ++a)
-                            out[(hh * D + li + a * SG) * ld] = on ? acc[a] * inv : 0.f;
-                    });
-            });
-        }
-
-        inline void k_attn_decode_combine(sycl::queue &q, const float *pm, const float *pl,
-                                          const float *pa, float *out, int64_t nq, int64_t D,
-                                          int64_t ld, int64_t nsplit)
-        {
-            if (D == 4 * SG)
-                k_attn_decode_combine_na<4>(q, pm, pl, pa, out, nq, D, ld, nsplit);
-            else if (D == 2 * SG)
-                k_attn_decode_combine_na<2>(q, pm, pl, pa, out, nq, D, ld, nsplit);
-            else
-                k_attn_decode_combine_na<1>(q, pm, pl, pa, out, nq, D, ld, nsplit);
-        }
-
         // output gate from the PRE-attention normed input: one BF16
         // materialization per nn.Linear output, then one per elementwise op
         void k_out_gate(sycl::queue &q, const float *of, const float *gf, uint16_t *ob,
@@ -2251,6 +1878,7 @@ namespace muse::gpu
             // runs before ctx_ because `used_` is declared before it.
             static std::vector<sycl::device> pick_devices(int want)
             {
+                want_sysman();
                 auto all = sycl::device::get_devices(sycl::info::device_type::gpu);
                 const int n = want > 0 ? std::min<int>(want, int(all.size())) : 1;
                 std::vector<sycl::device> devs(all.begin(), all.begin() + n);
@@ -2270,6 +1898,7 @@ namespace muse::gpu
                 if (used_.empty())
                     die("no Level-Zero GPU visible (check ONEAPI_DEVICE_SELECTOR and /dev/dri)");
                 ngpu_ = int(used_.size());
+                dev_bytes_.assign(size_t(ngpu_), 0);
                 nshard_ = opt.shards > 0 ? opt.shards : ngpu_;
 
                 // The tensor-parallel split has to divide the tensors it cuts.
@@ -2320,42 +1949,32 @@ namespace muse::gpu
                                ? std::min(opt.tap_window + block_, opt.max_seq)
                                : opt.max_seq;
                 spec_block_ = std::max<int64_t>(1, opt.spec_block);
-                fbq_ = std::min<int64_t>(512, std::max<int64_t>(1, block_));
-                fbk_ = 512;
-                if (flash_prefill_ && block_ > fbq_)
+                // One kernel serves both flash tiers and its shape is fixed (see
+                // flash_attention.h). Anything else runs the exact ones.
+                share_ = std::min(c.kv_groups(), nq_);
+                if ((flash_prefill_ || flash_decode_) &&
+                    (c.head_dim != flash::DIM || nq_ % share_))
                 {
-                    // Round the chunk to a whole number of query tiles. A
-                    // ragged last tile at an offset no full-width block ever
-                    // visits would be a shape prewarm cannot know to warm,
-                    // which is the one thing this tier must not have.
-                    const int64_t was = block_;
-                    block_ = ((block_ + fbq_ - 1) / fbq_) * fbq_;
-                    if (was != block_ && opt.verbose)
-                        std::fprintf(stderr, "[gpu] --flash-prefill: chunk %lld -> %lld "
-                                             "(a whole number of %lld-row query tiles)\n",
-                                     (long long)was, (long long)block_, (long long)fbq_);
+                    std::fprintf(stderr,
+                                 "[gpu] flash attention needs head_dim %lld and whole KV groups "
+                                 "(this split has head_dim %lld, %lld q heads per shard): using "
+                                 "the exact kernels\n",
+                                 (long long)flash::DIM, (long long)c.head_dim, (long long)nq_);
+                    flash_prefill_ = flash_decode_ = false;
                 }
-                if (flash_prefill_)
-                {
-                    const int64_t nqs = c.num_attention_heads / nshard_;
-                    // the tier broadcasts one KV head across the shard's query
-                    // heads; that is only valid if they all land in one GQA
-                    // group
-                    const int64_t g0 = 0, g1 = (nqs - 1) / c.kv_groups();
-                    if (g0 != g1)
-                        die("--flash-prefill needs every query head in a shard to share one "
-                            "KV head (this split spans " + std::to_string(g1 + 1) + " groups)");
-                }
+                for (int64_t li = 0; li < c.num_hidden_layers; ++li)
+                    if (!c.layer_is_sliding(li))
+                        globals_.push_back(li);
+                if (globals_.empty())
+                    die("this target has no global attention layer");
+                // Staging geometry. Both are overridable so a gate can force
+                // ring wraps on a context a tiny model gets through in seconds.
+                if (const char *e = getenv("MUSE_GPU_KV_UNIT"); e && *e)
+                    kv_unit_ = std::max<int64_t>(1, atoll(e) / KV_ALIGN) * KV_ALIGN;
+                if (const char *e = getenv("MUSE_GPU_KV_RING"); e && *e)
+                    ring_units_ = std::max<int64_t>(1, atoll(e));
                 if (const char *e = getenv("MUSE_GPU_DECODE_GEMV"); e && *e && *e != '0')
                     decode_gemv_ = true;
-                if (const char *e = getenv("MUSE_GPU_FD_SPLITS"); e && *e)
-                    fd_splits_ = std::max<int64_t>(1, atoll(e));
-                if (const char *e = getenv("MUSE_GPU_FD_KPS"); e && *e)
-                    fd_kps_ = std::max<int64_t>(16, atoll(e));
-                if (const char *e = getenv("MUSE_GPU_FD_HPG"); e && *e)
-                    fd_hpg_ = std::max<int64_t>(1, atoll(e));
-                if (const char *e = getenv("MUSE_GPU_FD_KPI"); e && *e)
-                    fd_kpi_ = std::max<int64_t>(1, atoll(e));
                 trace_dir_ = getenv("MUSE_GPU_TRACE");
                 // direct card-to-card by default; MUSE_GPU_XFER=host selects
                 // the pinned-host staging path (same speed, one hop longer)
@@ -2405,6 +2024,7 @@ namespace muse::gpu
                 peer_probe("after weights + scratch");
                 for (auto &d : shards_)
                     d.q.wait();
+                map_peers();
                 tbytes_ = wbytes_;
                 tim_.upload_s =
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -2423,8 +2043,20 @@ namespace muse::gpu
 
             ~SyclEngine() override
             {
-                if (host_ring_)
-                    sycl::free(host_ring_, ctx_);
+                for (void *p : {static_cast<void *>(host_ring_), static_cast<void *>(embed_)})
+                    if (p)
+                        sycl::free(p, ctx_);
+                for (Rope *r : {&rope_, &drope_})
+                    if (r->stage)
+                        sycl::free(r->stage, ctx_);
+                for (const auto &l : layers_)
+                    for (const auto *side : {&l.hk, &l.hv})
+                        for (uint16_t *p : *side)
+                            if (p)
+                                sycl::free(p, ctx_);
+                for (const auto &r : saved_)
+                    for (char *p : r.mem)
+                        sycl::free(p, ctx_);
                 for (const auto &p : owned_)
                     if (p.second >= 0 && p.first)
                         sycl::free(p.first, shards_[size_t(p.second)].q);
@@ -2498,6 +2130,49 @@ namespace muse::gpu
                 len_ = n;
                 draft_end_ = std::min(draft_end_, n);
             }
+
+            bool save_rings(int slot) override
+            {
+                if (slot < 0)
+                    die("save_rings(" + std::to_string(slot) + ")");
+                if (size_t(slot) >= saved_.size())
+                    saved_.resize(size_t(slot) + 1);
+                Rings &r = saved_[size_t(slot)];
+                if (r.mem.empty())
+                {
+                    size_t bytes = 0;
+                    each_ring(0, [&](uint16_t *, size_t row, int64_t cap, int64_t keep) {
+                        bytes += row * size_t(std::min(cap, keep));
+                    });
+                    if (host_ram_missing(int64_t(bytes) * nshard_) > 0)
+                        return false;
+                    for (int sh = 0; sh < nshard_; ++sh)
+                    {
+                        char *p = sycl::malloc_host<char>(bytes, ctx_);
+                        if (!p)
+                        {
+                            for (char *q : r.mem)
+                                sycl::free(q, ctx_);
+                            r.mem.clear();
+                            return false;
+                        }
+                        r.mem.push_back(p);
+                    }
+                }
+                r.pos = len_;
+                copy_rings(r, true);
+                return true;
+            }
+
+            void load_rings(int slot) override
+            {
+                if (slot < 0 || size_t(slot) >= saved_.size() || saved_[size_t(slot)].pos < 0)
+                    die("no rings saved in slot " + std::to_string(slot));
+                const Rings &r = saved_[size_t(slot)];
+                copy_rings(r, false);
+                set_cache_len(r.pos);
+            }
+
             int64_t sliding_window() const override { return cfg_->sliding_window; }
             int64_t spec_block() const override { return dlayers_.empty() ? 0 : dcfg_.block_size; }
 
@@ -2521,23 +2196,15 @@ namespace muse::gpu
             void prewarm() override
             {
                 const Config &c = *cfg_;
-                const int64_t V = c.vocab_size, KD = c.kv_dim() / kv_split_;
+                const int64_t V = c.vocab_size;
                 const int64_t saved_len = len_;
 
+                place_kv();
                 // The forwards below attend over KV rows nothing has written.
                 // Uninitialized VRAM is not guaranteed finite, and a NaN
                 // propagating out of the first softmax would make every
                 // downstream timing and any post-prewarm probe meaningless.
-                for (const auto &l : layers_)
-                    for (int i = 0; i < nshard_; ++i)
-                    {
-                        shards_[size_t(i)].q.memset(l.kc[size_t(i)], 0,
-                                                    size_t(l.cap * KD) * 2);
-                        shards_[size_t(i)].q.memset(l.vc[size_t(i)], 0,
-                                                    size_t(l.cap * KD) * 2);
-                    }
-                for (auto &d : shards_)
-                    d.q.wait();
+                zero_kv();
 
                 std::vector<float> sink(size_t(V) * size_t(std::max<int64_t>(1, spec_block_)));
                 const auto t0 = std::chrono::steady_clock::now();
@@ -2554,34 +2221,35 @@ namespace muse::gpu
                     b = w + 1;
                 }
 
+                // No shape depends on depth, only the number of keys does. So
+                // warm each width where a forward is cheap, and spend one at the
+                // very end of the context, on the widest block, to prove the
+                // depth itself and the way there through system RAM. (At 1M that
+                // is seconds; running every width there took half a minute.)
                 for (int64_t w : widths)
                 {
                     std::vector<int64_t> ids(size_t(w), 0);
-                    // Deepest position first: the attention tiers size their
-                    // per-tile matmuls from the context length, so the widest
-                    // key tile only appears at depth.
-                    const int64_t pos = std::max<int64_t>(0, max_seq_ - w);
+                    const int64_t pos = std::clamp<int64_t>(2 * widest, 0, max_seq_ - w);
                     len_ = pos;
                     forward_block(ids.data(), pos, w, sink.data());
                 }
-                // ...and the shallow end: at pos0 == 0 the key runs are
-                // shorter than a full tile, which is a different primitive
-                // from every one warmed above. This is the first chunk of
-                // every request.
+                // ...the first chunk of every request, and the last one the
+                // context can hold
+                for (int64_t pos : {int64_t(0), max_seq_ - widest})
                 {
                     std::vector<int64_t> ids(size_t(widest), 0);
-                    len_ = 0;
-                    forward_block(ids.data(), 0, widest, sink.data());
+                    len_ = pos;
+                    forward_block(ids.data(), pos, widest, sink.data());
                 }
 
                 // Decode: n == 1 collapses the leading dimension to 1 and
-                // takes the GEMV tier and the split-K attention, so it shares
-                // no shape at all with the above.
+                // takes the GEMV tier, so it shares no shape with the above.
                 {
                     int64_t one = 0;
                     len_ = std::max<int64_t>(0, max_seq_ - 1);
                     forward_block(&one, len_, 1, sink.data());
                 }
+                pace_stream(sink.data());
 
                 if (!dlayers_.empty())
                 {
@@ -2621,16 +2289,8 @@ namespace muse::gpu
 
                 len_ = saved_len;
                 reset_cache();
-                for (const auto &l : layers_)
-                    for (int i = 0; i < nshard_; ++i)
-                    {
-                        shards_[size_t(i)].q.memset(l.kc[size_t(i)], 0,
-                                                    size_t(l.cap * KD) * 2);
-                        shards_[size_t(i)].q.memset(l.vc[size_t(i)], 0,
-                                                    size_t(l.cap * KD) * 2);
-                    }
-                for (auto &d : shards_)
-                    d.q.wait();
+                zero_kv();
+                staged_bytes_ = 0;
                 // prewarm's own forwards are not the user's tokens
                 tim_ = Timings{tim_.upload_s, 0, 0, 0, 0};
                 if (opt_.verbose)
@@ -2640,7 +2300,7 @@ namespace muse::gpu
                                      std::chrono::steady_clock::now() - t0).count());
                     for (int64_t w : widths)
                         std::fprintf(stderr, " %lld", (long long)w);
-                    std::fprintf(stderr, " + decode, depth %lld)\n", (long long)max_seq_);
+                    std::fprintf(stderr, " + decode, to depth %lld)\n", (long long)max_seq_);
                     const auto fm = free_mem();
                     for (size_t i = 0; i < fm.size(); ++i)
                         if (fm[i] > 0)
@@ -2654,21 +2314,9 @@ namespace muse::gpu
 
             std::vector<int64_t> free_mem() const override
             {
-                std::vector<int64_t> out(size_t(ngpu_), 0);
+                std::vector<int64_t> out;
                 for (int g = 0; g < ngpu_; ++g)
-                {
-                    try
-                    {
-                        out[size_t(g)] = int64_t(
-                            used_[size_t(g)]
-                                .get_info<sycl::ext::intel::info::device::free_memory>());
-                    }
-                    catch (...)
-                    {
-                        // no SYSMAN in the environment; 0 means "unknown", and
-                        // callers print that rather than a fabricated number
-                    }
-                }
+                    out.push_back(card_free(g));
                 return out;
             }
             const Timings &timings() const override { return tim_; }
@@ -2678,6 +2326,10 @@ namespace muse::gpu
                 std::fprintf(f, "  weights   %8.2f GiB, %d shard(s) on %d card(s)\n",
                              double(wbytes_) / 1073741824.0, nshard_, ngpu_);
                 std::fprintf(f, "  kv cache  %8.2f GiB\n", double(kvbytes_) / 1073741824.0);
+                if (kvhost_)
+                    std::fprintf(f, "  kv in RAM %8.2f GiB past position %lld, %.2f GB staged\n",
+                                 double(kvhost_) / 1073741824.0, (long long)kv_res_,
+                                 double(staged_bytes_) / 1e9);
                 std::fprintf(f, "  upload    %8.2f s\n", tim_.upload_s);
                 if (tim_.prefill_tokens)
                     std::fprintf(f, "  prefill   %8.3f s  %8ld tok  %9.2f tok/s\n",
@@ -2761,8 +2413,24 @@ namespace muse::gpu
         private:
             // ------------------------------------------------------------ alloc
 
+            int64_t card_free(int gpu) const
+            {
+                try
+                {
+                    return int64_t(used_[size_t(gpu)]
+                                       .get_info<sycl::ext::intel::info::device::free_memory>());
+                }
+                catch (...)
+                {
+                    // SYSMAN turned off; 0 means "unknown", and callers print
+                    // that rather than a fabricated number
+                    return 0;
+                }
+            }
+
             void seal_allocs(int mode) override
             {
+                place_kv();
                 sealed_ = mode;
                 post_seal_bytes_ = 0;
                 if (opt_.verbose && mode)
@@ -2804,11 +2472,18 @@ namespace muse::gpu
                         free(sym);
                     }
                 }
-                T *p = sycl::malloc_device<T>(count, d.q);
+                // Stop short of the last byte. The driver hands out memory it then
+                // needs to run anything at all, and from there it does not fail,
+                // it hangs. (4 us a query; 0 is "unknown".)
+                const int64_t bytes = int64_t(count * sizeof(T)), free = card_free(d.gpu);
+                T *p = free && free < bytes + (int64_t(64) << 20)
+                           ? nullptr
+                           : sycl::malloc_device<T>(count, d.q);
                 if (!p)
                     die("device " + std::to_string(dev) + ": out of memory allocating " +
                         std::to_string(count * sizeof(T) / 1048576) + " MiB");
                 owned_.emplace_back(static_cast<void *>(p), dev);
+                dev_bytes_[size_t(d.gpu)] += int64_t(count * sizeof(T));
                 return p;
             }
 
@@ -2936,14 +2611,20 @@ namespace muse::gpu
                 const int64_t L = c.num_hidden_layers, ns = nshard_;
                 const int64_t QDs = QD / ns, Is = I / ns, Vs = V / ns;
 
-                embed_.assign(size_t(ns), nullptr);
+                // One copy of the embedding table, in pinned system RAM, that
+                // every card reads directly. It is 2.5 GiB, and a forward wants
+                // 13 KiB of it per token: a card's worth of VRAM for that is
+                // 410 000 positions of KV cache spent on 1 ms per prefill block.
+                check_host_ram(V * H * 2, "the embedding table");
+                embed_ = sycl::malloc_host<uint16_t>(size_t(V * H), ctx_);
+                if (!embed_)
+                    die("could not pin " + std::to_string(V * H * 2 >> 20) +
+                        " MiB of system RAM for the embedding table");
+                std::memcpy(embed_, v.embed, size_t(V * H) * 2);
                 lm_head_.assign(size_t(ns), QW{});
                 final_norm_.assign(size_t(ns), nullptr);
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
-                    // The embedding table is replicated so every shard can build
-                    // its own copy of the residual stream with no broadcast.
-                    embed_[size_t(sh)] = up(int(sh), v.embed, size_t(V * H));
                     final_norm_[size_t(sh)] = up(int(sh), v.final_norm, size_t(H));
                     // vocab-parallel head: shard sh owns rows [sh*Vs, (sh+1)*Vs).
                     // The multiplier and softcap are elementwise and commute
@@ -2958,16 +2639,12 @@ namespace muse::gpu
                     GpuLayer &g = layers_[size_t(li)];
                     g.cap = c.layer_is_sliding(li) ? std::min(c.sliding_window + block_, max_seq_)
                                                    : max_seq_;
-                    // --flash-prefill reads keys a whole FBK tile at a time
-                    // from an FBK-aligned slot; that is only in bounds, and
-                    // only free of the ring's wrap point, if the ring holds a
-                    // whole number of tiles. Costs at most FBK-1 rows per
-                    // layer (~27 MiB across the 30B's 52 layers) and buys a
-                    // fixed matmul shape for the whole tier.
-                    if (flash_prefill_)
-                        g.cap = ((g.cap + fbk_ - 1) / fbk_) * fbk_;
+                    // flash attention reads keys a whole step at a time, and a
+                    // step must not straddle the end of the ring
+                    if (flash_prefill_ || flash_decode_)
+                        g.cap = round_up(g.cap, flash::STEP);
                     for (auto *arr : {&g.input_ln, &g.post_attn_ln, &g.pre_ff_ln, &g.post_ff_ln,
-                                      &g.kc, &g.vc})
+                                      &g.kc, &g.vc, &g.hk, &g.hv})
                         arr->assign(size_t(ns), nullptr);
                     for (auto *arr : {&g.k_, &g.v_, &g.q, &g.gate, &g.mlp_gate, &g.mlp_up, &g.o,
                                       &g.mlp_down})
@@ -2993,11 +2670,9 @@ namespace muse::gpu
                         g.o[k] = up_cols_w(d, t.o, H, QD, sh * QDs, QDs);
                         g.mlp_down[k] = up_cols_w(d, t.mlp_down, H, I, sh * Is, Is);
 
-                        g.kc[k] = dalloc<uint16_t>(d, size_t(g.cap * KD));
-                        g.vc[k] = dalloc<uint16_t>(d, size_t(g.cap * KD));
-                        shards_[k].q.memset(g.kc[k], 0, size_t(g.cap * KD) * 2);
-                        shards_[k].q.memset(g.vc[k], 0, size_t(g.cap * KD) * 2);
-                        kvbytes_ += int64_t(g.cap * KD) * 4;
+                        // the global layers wait for place_kv()
+                        if (c.layer_is_sliding(li))
+                            alloc_kv(g, d, g.cap);
                     }
                 }
                 stage_.clear();
@@ -3008,6 +2683,572 @@ namespace muse::gpu
                 dbuf8_.shrink_to_fit();
             }
 
+            static int64_t round_up(int64_t n, int64_t to) { return (n + to - 1) / to * to; }
+
+            // ------------------------------------------------------------ rope
+            //
+            // cos/sin for every position stay on the HOST, and each forward
+            // uploads the rows it is about to use: 512 bytes per token, against
+            // 512 MiB per card for the whole table at a 1M context, all of it
+            // read once and by 16 rows at a time.
+            struct Rope
+            {
+                int64_t half = 0, rows = 0;     // head_dim / 2, window length
+                std::vector<uint16_t> cos, sin; // bf16 [max_seq, half]
+                float *stage = nullptr;         // pinned [2, rows, half]
+                std::vector<float *> c, s;      // the window, per shard
+            };
+
+            void build_rope(Rope &r, const Config &c, int64_t rows)
+            {
+                r.half = c.head_dim / 2;
+                r.rows = std::min(rows, max_seq_);
+                r.cos.resize(size_t(max_seq_ * r.half));
+                r.sin.resize(size_t(max_seq_ * r.half));
+                // The twin builds cos/sin through the stock f32 chain; reuse
+                // the oracle's builder so the two engines cannot drift on rope.
+                constexpr int64_t STEP = 4096;
+#pragma omp parallel for schedule(static)
+                for (int64_t t0 = 0; t0 < max_seq_; t0 += STEP)
+                {
+                    const auto t = muse::build_rope_table(c, std::min(STEP, max_seq_ - t0), false,
+                                                          prec::Dtype::BF16, t0);
+                    for (size_t i = 0; i < t.cos.size(); ++i)
+                    {
+                        r.cos[size_t(t0 * r.half) + i] = muse::bf16::f32_to_bf16(float(t.cos[i]));
+                        r.sin[size_t(t0 * r.half) + i] = muse::bf16::f32_to_bf16(float(t.sin[i]));
+                    }
+                }
+                r.stage = sycl::malloc_host<float>(size_t(2 * r.rows * r.half), ctx_);
+                if (!r.stage)
+                    die("could not pin the rope staging buffer");
+                for (int i = 0; i < nshard_; ++i)
+                {
+                    r.c.push_back(dalloc<float>(i, size_t(r.rows * r.half)));
+                    r.s.push_back(dalloc<float>(i, size_t(r.rows * r.half)));
+                }
+            }
+
+            // Positions [first, first + n) become rows [0, n) of the window.
+            // Every entry point drains the queues before it returns, so the
+            // stage is free again by the next call.
+            void load_rope(Rope &r, int64_t first, int64_t n)
+            {
+                if (n > r.rows || first < 0 || first + n > max_seq_)
+                    die("rope window outside --max-seq");
+                const size_t len = size_t(n * r.half), at = size_t(first * r.half);
+                float *s = r.stage + r.rows * r.half;
+                for (size_t i = 0; i < len; ++i)
+                {
+                    r.stage[i] = muse::bf16::bf16_to_f32(r.cos[at + i]);
+                    s[i] = muse::bf16::bf16_to_f32(r.sin[at + i]);
+                }
+                for (int i = 0; i < nshard_; ++i)
+                {
+                    shards_[size_t(i)].q.memcpy(r.c[size_t(i)], r.stage, len * 4);
+                    shards_[size_t(i)].q.memcpy(r.s[size_t(i)], s, len * 4);
+                }
+            }
+
+            // ------------------------------------------------- KV in system RAM
+            //
+            // Only the global layers' cache grows with context, and at 1M
+            // positions it is 6.5 GiB per card that a BF16 target with a
+            // drafter does not have. So each global layer keeps its first
+            // `kv_res_` rows in VRAM and the rest in pinned system RAM, and
+            // attention reads the rest through a small VRAM ring.
+            //
+            // By POSITION, not by layer: a conversation shorter than kv_res_
+            // never touches the bus, whatever --max-seq is.
+            //
+            // The ring is what hides the bus. PCIe 5.0 x8 moves 28 GB/s and one
+            // global layer comes round every four, so the rows of the next one
+            // are copied in while the three sliding layers between them
+            // compute.
+            //
+            // The trap is that a card has ONE copy engine, and the all-reduce
+            // needs it 104 times a forward. Streaming on a second queue makes
+            // the engine time-slice between the two, and every all-reduce then
+            // waits ~340 us: a 22 ms forward took 57. (A low-priority second
+            // queue avoids that and deadlocks instead: once a kernel WAITS on a
+            // low-priority copy, neither ever runs again.) So both go through
+            // one in-order queue, and stage_pump() puts in behind each
+            // all-reduce only as many bytes as will be gone before the next.
+            // Measured cost of that: nothing. docs/gpu.md has the table.
+            //
+            // None of this can change a result. How attention cuts up the keys
+            // follows from the block's shape and position alone, and it carries
+            // its sums from one launch to the next exactly, so any placement is
+            // bit-identical to any other, and the gates check it.
+
+            static constexpr int64_t KV_ALIGN = 256; // of kv_res_ and of a unit
+            // Units attention collects before it launches: 32K keys, so that
+            // every slice of a decode step gets a stretch worth starting for.
+            static constexpr int64_t STAGE_GROUP = 4;
+            static constexpr size_t KV_COPY = size_t(4) << 20;
+            static constexpr double MiB = 1048576.0, GiB = 1073741824.0;
+
+            // Rows a global layer's cache holds.
+            int64_t kv_rows() const { return layers_[size_t(globals_[0])].cap; }
+            int64_t kv_width() const { return cfg_->kv_dim() / kv_split_; }
+
+            void alloc_kv(GpuLayer &g, int sh, int64_t rows)
+            {
+                const size_t n = size_t(rows * kv_width());
+                for (auto *side : {&g.kc, &g.vc})
+                {
+                    (*side)[size_t(sh)] = dalloc<uint16_t>(sh, n);
+                    shards_[size_t(sh)].q.memset((*side)[size_t(sh)], 0, n * 2);
+                }
+                kvbytes_ += int64_t(n) * 4;
+            }
+
+            // How many leading positions fit in VRAM beside everything already
+            // allocated and `reserve`. A card the driver will not report on falls
+            // back to this engine's own books.
+            int64_t fit_kv(int64_t rows, int64_t reserve)
+            {
+                const auto free = free_mem();
+                const int64_t row = int64_t(globals_.size()) * kv_width() * 4;
+                const int64_t ring = ring_units_ * kv_unit_ * kv_width() * 4;
+                if (const char *e = getenv("MUSE_GPU_KV_RESERVE_MIB"); e && *e)
+                    reserve = atoll(e) << 20;
+                int64_t fit = rows;
+                for (int g = 0; g < ngpu_; ++g)
+                {
+                    const int64_t n = (nshard_ + ngpu_ - 1 - g) / ngpu_; // shards on this card
+                    int64_t have = free[size_t(g)];
+                    if (have <= 0)
+                        have = int64_t(used_[size_t(g)]
+                                           .get_info<sycl::info::device::global_mem_size>()) -
+                               dev_bytes_[size_t(g)] - int64_t(0.35 * GiB);
+                    have = (have - reserve) / std::max<int64_t>(1, n);
+                    if (have < rows * row)
+                        fit = std::min(fit, std::max<int64_t>(0, have - ring) / row);
+                }
+                return fit;
+            }
+
+            // Runs LAST, once the drafter and the tower have claimed theirs: only
+            // then is it known what is left to divide up, or whether it will do.
+            // Idempotent.
+            void place_kv()
+            {
+                if (kv_placed_)
+                    return;
+                kv_placed_ = true;
+                const int64_t rows = kv_rows(), KD = kv_width();
+                int64_t res = rows;
+                if (opt_.kv_resident == KV_AUTO)
+                    res = fit_kv(rows, kv_reserve_);
+                else if (opt_.kv_resident == KV_VRAM)
+                {
+                    const int64_t fit = fit_kv(rows, kv_reserve_ / 2);
+                    if (fit < rows)
+                        die("out of memory: " + std::to_string(fit) + " of the KV cache's " +
+                            std::to_string(rows) + " positions fit in VRAM");
+                }
+                else if (opt_.kv_resident == KV_HOST)
+                    res = 0;
+                else if (opt_.kv_resident > 0)
+                    res = opt_.kv_resident;
+                else
+                    die("kv_resident must be a position count, KV_VRAM, KV_AUTO or KV_HOST");
+                if (res < rows)
+                    res = std::max(KV_ALIGN, opt_.kv_resident > 0 ? round_up(res, KV_ALIGN)
+                                                                  : res / KV_ALIGN * KV_ALIGN);
+                kv_res_ = std::min(res, rows);
+
+                const int64_t spill = rows - kv_res_;
+                if (spill > 0)
+                {
+                    if (!flash_prefill_ || !flash_decode_)
+                        die("only " + std::to_string(kv_res_) + " of " + std::to_string(rows) +
+                            " KV positions fit in VRAM, and the exact attention tiers cannot read "
+                            "the rest from system RAM: use --flash-prefill --flash-decode, or a "
+                            "smaller --max-seq");
+                    const int64_t need =
+                        spill * KD * 4 * int64_t(globals_.size()) * int64_t(nshard_);
+                    check_host_ram(need, "the KV cache (sized by --max-seq)");
+                }
+
+                for (int64_t li : globals_)
+                {
+                    GpuLayer &g = layers_[size_t(li)];
+                    for (int sh = 0; sh < nshard_; ++sh)
+                    {
+                        alloc_kv(g, sh, kv_res_);
+                        if (!spill)
+                            continue;
+                        g.res = kv_res_;
+                        for (auto *side : {&g.hk, &g.hv})
+                        {
+                            uint16_t *p = sycl::malloc_host<uint16_t>(size_t(spill * KD), ctx_);
+                            if (!p)
+                                die("could not pin " + std::to_string(spill * KD * 2 >> 20) +
+                                    " MiB of system RAM for the KV cache");
+                            (*side)[size_t(sh)] = p;
+                            kvhost_ += spill * KD * 2;
+                        }
+                    }
+                }
+                if (spill > 0)
+                {
+                    // Never more ring than one forward carries, and never less
+                    // than one launch reads.
+                    const int64_t units =
+                        (spill + kv_unit_ - 1) / kv_unit_ * int64_t(globals_.size());
+                    ring_units_ = std::max(std::min(units, ring_units_), STAGE_GROUP);
+                    const size_t n = size_t(ring_units_ * kv_unit_ * KD);
+                    for (int sh = 0; sh < nshard_; ++sh)
+                    {
+                        Dev &d = shards_[size_t(sh)];
+                        d.cq.emplace(ctx_, d.dev, sycl::property::queue::in_order{});
+                        d.rk = dalloc<uint16_t>(sh, n);
+                        d.rv = dalloc<uint16_t>(sh, n);
+                        d.q.memset(d.rk, 0, n * 2);
+                        d.q.memset(d.rv, 0, n * 2);
+                        d.filled.resize(size_t(ring_units_));
+                        d.freed.resize(size_t(ring_units_));
+                        kvring_ += int64_t(n) * 4;
+                    }
+                }
+                for (auto &d : shards_)
+                    d.q.wait();
+                zero_host_kv();
+                if (opt_.verbose)
+                {
+                    if (spill > 0)
+                        std::fprintf(stderr,
+                                     "[gpu] KV: positions 0-%lld in VRAM (%.2f GiB/shard), "
+                                     "%lld-%lld in system RAM (%.2f GiB), %.0f MiB/shard "
+                                     "staging ring\n",
+                                     (long long)kv_res_,
+                                     double(kv_res_ * KD * 4 * int64_t(globals_.size())) / GiB,
+                                     (long long)kv_res_, (long long)rows, double(kvhost_) / GiB,
+                                     double(kvring_) / nshard_ / MiB);
+                    else
+                        std::fprintf(stderr, "[gpu] KV: all %lld positions in VRAM\n",
+                                     (long long)rows);
+                }
+            }
+
+            KvPlacement kv_placement() const override
+            {
+                if (!kv_placed_)
+                    return {};
+                const int64_t rows = kv_rows();
+                return {rows, kv_res_,
+                        kv_res_ * kv_width() * 4 * int64_t(globals_.size()) * nshard_, kvhost_,
+                        kvring_};
+            }
+
+            // Pinned pages cannot be reclaimed, so running the machine out of
+            // them is not an allocation failure but the OOM killer, later. How
+            // much too little there is for `need` more bytes, keeping 4 GiB free;
+            // `avail` says what there is.
+            static int64_t host_ram_missing(int64_t need, int64_t *avail = nullptr)
+            {
+                int64_t have = 0;
+                if (FILE *f = std::fopen("/proc/meminfo", "r"))
+                {
+                    char line[256];
+                    long long kb = 0;
+                    while (std::fgets(line, sizeof line, f))
+                        if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1)
+                            have = int64_t(kb) * 1024;
+                    std::fclose(f);
+                }
+                if (avail)
+                    *avail = have;
+                return have > 0 ? need + (int64_t(4) << 30) - have : 0;
+            }
+
+            static void check_host_ram(int64_t need, const char *what)
+            {
+                int64_t avail = 0;
+                if (host_ram_missing(need, &avail) > 0)
+                {
+                    char m[256];
+                    std::snprintf(m, sizeof m,
+                                  "%s needs %.1f GiB of system RAM, and of the %.1f GiB available "
+                                  "4 are kept free",
+                                  what, double(need) / GiB, double(avail) / GiB);
+                    die(m);
+                }
+            }
+
+            // ---- rings put aside
+            //
+            // A rewind of more than `block_` tokens finds the rows it needs
+            // overwritten in every ring, though all the global layers' rows are
+            // still there. What is missing is 0.2 GiB; computing it again means
+            // the whole prompt again, and at the far end of a 1M context that is
+            // a quarter of an hour because an answer ran past 2048 tokens.
+            struct Rings
+            {
+                int64_t pos = -1;
+                std::vector<char *> mem; // one pinned block per shard
+            };
+
+            // f(ring, bytes per row, rows it holds, rows a position needs) for
+            // everything on a shard that is a window long.
+            template <class F> void each_ring(int sh, F &&f) const
+            {
+                for (size_t li = 0; li < layers_.size(); ++li)
+                    if (cfg_->layer_is_sliding(int64_t(li)))
+                        for (uint16_t *ring : {layers_[li].kc[size_t(sh)], layers_[li].vc[size_t(sh)]})
+                            f(ring, size_t(kv_width()) * 2, layers_[li].cap, cfg_->sliding_window);
+                if (opt_.tap_window > 0)
+                    for (uint16_t *tap : shards_[size_t(sh)].taps)
+                        f(tap, size_t(cfg_->hidden_size / nshard_) * 2, tap_cap_, opt_.tap_window);
+            }
+
+            // The rows just before r.pos, from every ring to r.mem or back.
+            void copy_rings(const Rings &r, bool save)
+            {
+                for (int sh = 0; sh < nshard_; ++sh)
+                {
+                    sycl::queue &q = shards_[size_t(sh)].q;
+                    char *mem = r.mem[size_t(sh)];
+                    each_ring(sh, [&](uint16_t *ring, size_t row, int64_t cap, int64_t keep) {
+                        for (int64_t p = std::max<int64_t>(0, r.pos - std::min(cap, keep)), n;
+                             p < r.pos; p += n)
+                        {
+                            n = std::min(cap - p % cap, r.pos - p);
+                            char *at = reinterpret_cast<char *>(ring) + size_t(p % cap) * row;
+                            const size_t bytes = size_t(n) * row;
+                            save ? q.memcpy(mem, at, bytes) : q.memcpy(at, mem, bytes);
+                            mem += bytes;
+                        }
+                    });
+                }
+                for (auto &d : shards_)
+                    d.q.wait();
+            }
+
+            void zero_host_kv()
+            {
+                if (kv_res_ >= kv_rows())
+                    return;
+                const int64_t n = (kv_rows() - kv_res_) * kv_width(), STEP = int64_t(1) << 22;
+                std::vector<uint16_t *> all;
+                for (int64_t li : globals_)
+                    for (const auto *side : {&layers_[size_t(li)].hk, &layers_[size_t(li)].hv})
+                        all.insert(all.end(), side->begin(), side->end());
+                const int64_t parts = (n + STEP - 1) / STEP, jobs = int64_t(all.size()) * parts;
+#pragma omp parallel for schedule(dynamic)
+                for (int64_t i = 0; i < jobs; ++i)
+                {
+                    const int64_t off = i % parts * STEP;
+                    std::memset(all[size_t(i / parts)] + off, 0,
+                                size_t(std::min(STEP, n - off)) * 2);
+                }
+            }
+
+            void zero_kv()
+            {
+                for (const auto &l : layers_)
+                    for (int i = 0; i < nshard_; ++i)
+                    {
+                        const size_t n = size_t(std::min(l.cap, l.res) * kv_width()) * 2;
+                        shards_[size_t(i)].q.memset(l.kc[size_t(i)], 0, n);
+                        shards_[size_t(i)].q.memset(l.vc[size_t(i)], 0, n);
+                    }
+                for (auto &d : shards_)
+                    d.q.wait();
+                zero_host_kv();
+            }
+
+            // How much of the stream fits behind each all-reduce: time the bus,
+            // time a few forwards that stage nothing, and keep what the one can
+            // carry during a layer of the other. pace_for() divides it up.
+            //
+            // Narrow blocks only. A wide one spends so much longer per layer
+            // that the bus is idle most of the time anyway, so it can use the
+            // widest pace measured here.
+            void pace_stream(float *sink)
+            {
+                pace_.clear();
+                if (kv_res_ >= kv_rows())
+                    return;
+                using clock = std::chrono::steady_clock;
+                const auto secs = [](clock::time_point t) {
+                    return std::chrono::duration<double>(clock::now() - t).count();
+                };
+                const int64_t KD = kv_width();
+                const size_t side = size_t(std::min({ring_units_ * kv_unit_, kv_rows() - kv_res_,
+                                                     int64_t(1) << 18}) * KD) * 2;
+                const GpuLayer &l = layers_[size_t(globals_[0])];
+                double bus = 0;
+                for (int rep = 0; rep < 3; ++rep)
+                {
+                    const auto t = clock::now();
+                    for (int sh = 0; sh < nshard_; ++sh)
+                    {
+                        Dev &d = shards_[size_t(sh)];
+                        for (size_t off = 0; off < side; off += KV_COPY)
+                            d.cq->memcpy(reinterpret_cast<char *>(d.rk) + off,
+                                         reinterpret_cast<const char *>(l.hk[size_t(sh)]) + off,
+                                         std::min(KV_COPY, side - off));
+                    }
+                    for (auto &d : shards_)
+                        d.cq->wait();
+                    bus = std::max(bus, double(side) / secs(t));
+                }
+                const double unit = double(kv_unit_ * KD) * 4;
+                for (int64_t w : {int64_t(1), int64_t(16), int64_t(64)})
+                {
+                    if (w > block_ || prefill_bucket(w, block_) != w || w > kv_res_)
+                        continue;
+                    std::vector<int64_t> ids(size_t(w), 0);
+                    double best = 1e9;
+                    for (int rep = 0; rep < 3; ++rep)
+                    {
+                        const auto t = clock::now();
+                        forward_block(ids.data(), std::min(kv_res_ - w, int64_t(4096)), w, sink);
+                        best = std::min(best, secs(t));
+                    }
+                    pace_[w] = best / double(cfg_->num_hidden_layers) * bus / unit;
+                }
+                if (opt_.verbose)
+                {
+                    std::fprintf(stderr, "[gpu] KV stream: %.1f GB/s per card, MiB in a layer's "
+                                         "time:", bus / 1e9 * double((nshard_ + ngpu_ - 1) / ngpu_));
+                    for (const auto &[w, u] : pace_)
+                        std::fprintf(stderr, "  %lld rows %.0f", (long long)w, u * unit / MiB);
+                    std::fprintf(stderr, "\n");
+                }
+            }
+
+            // Units to send behind the all-reduce after attention and behind the
+            // one after the MLP, for this forward.
+            //
+            // A layer is two stretches of work, each ending in an all-reduce:
+            // the MLP is 62% of a decode layer, everything from its reduction
+            // to the next attention's is 28%. A copy that is late holds up the
+            // all-reduce queued behind it, so if the rows can be had with a
+            // margin on both, leave one. If they cannot, the bus sets the pace
+            // of the whole forward: whatever an all-reduce then loses, the next
+            // global layer does not wait, and a gap left empty is lost for good.
+            std::pair<int64_t, int64_t> pace_for(int64_t width) const
+            {
+                const auto it = pace_.upper_bound(width);
+                if (it == pace_.begin())
+                    return {};
+                const double layer = std::prev(it)->second;
+                const double between = layer * double(layers_.size()) / double(globals_.size());
+                if (double(st_units_) > 0.76 * between)
+                    return {int64_t(std::ceil(0.62 * layer)), int64_t(std::ceil(0.28 * layer))};
+                return {std::llround(0.55 * layer), std::llround(0.21 * layer)};
+            }
+
+            // ---- one forward's staging
+            //
+            // Every global layer reads the same span, so unit u of the g-th
+            // global layer is simply number g * st_units_ + u of the forward,
+            // and lands in ring slot (number % ring_units_).
+
+            void stage_begin(int64_t pos0, int64_t end)
+            {
+                st_pos0_ = pos0;
+                st_end_ = end;
+                st_units_ = end > kv_res_ ? (end - kv_res_ + kv_unit_ - 1) / kv_unit_ : 0;
+                for (auto &d : shards_)
+                    d.sent = d.done = 0;
+            }
+
+            // Put up to `limit` more units per shard in flight, as far as the
+            // ring has room and no further than the first `layers` global
+            // layers.
+            //
+            // Between layers `limit` is what fits before the next all-reduce.
+            // Inside a global layer's attention it is as much as possible, but
+            // only of THAT layer: the next one's units would get in line ahead
+            // of this layer's own all-reduce and hold it up by a whole ring.
+            void stage_pump(int64_t limit, int64_t layers)
+            {
+                const int64_t total = st_units_ * layers, KD = kv_width();
+                for (int sh = 0; sh < nshard_ && total; ++sh)
+                {
+                    Dev &d = shards_[size_t(sh)];
+                    for (int64_t k = 0; k < limit && d.sent < total &&
+                                        d.sent < d.done + ring_units_; ++k, ++d.sent)
+                    {
+                        const GpuLayer &l = layers_[size_t(globals_[size_t(d.sent / st_units_)])];
+                        const size_t slot = size_t(d.sent % ring_units_);
+                        const int64_t from = d.sent % st_units_ * kv_unit_;
+                        // this forward's own rows are not in system RAM yet;
+                        // stage_wait() adds them once they are computed
+                        const int64_t rows = std::min(kv_unit_, st_pos0_ - kv_res_ - from);
+                        if (rows <= 0)
+                            continue;
+                        const size_t bytes = size_t(rows * KD) * 2;
+                        const std::pair<uint16_t *, const uint16_t *> sides[] = {
+                            {d.rk, l.hk[size_t(sh)]}, {d.rv, l.hv[size_t(sh)]}};
+                        bool first = d.sent >= ring_units_;
+                        for (const auto &[dst, src] : sides)
+                            for (size_t off = 0; off < bytes; off += KV_COPY)
+                            {
+                                d.filled[slot] = d.cq->submit([&](sycl::handler &h) {
+                                    // whoever read this slot last must be done;
+                                    // the queue is in order, so once is enough
+                                    if (first)
+                                        h.depends_on(d.freed[slot]);
+                                    h.memcpy(reinterpret_cast<char *>(
+                                                 dst + int64_t(slot) * kv_unit_ * KD) + off,
+                                             reinterpret_cast<const char *>(src + from * KD) + off,
+                                             std::min(KV_COPY, bytes - off));
+                                });
+                                first = false;
+                            }
+                        staged_bytes_ += int64_t(bytes) * 2;
+                    }
+                }
+            }
+
+            // Make unit u of the g-th global layer readable by the kernels
+            // submitted next, including any rows this forward just computed
+            // (still in kb/vf), which also go home to system RAM from here.
+            void stage_wait(int64_t g, int64_t u, int64_t B)
+            {
+                const int64_t num = g * st_units_ + u, KD = kv_width();
+                while (shards_[0].sent <= num)
+                    stage_pump(1, g + 1);
+                const GpuLayer &l = layers_[size_t(globals_[size_t(g)])];
+                const int64_t slot = num % ring_units_, a = kv_res_ + u * kv_unit_;
+                const int64_t lo = std::max(a, st_pos0_), n = std::min(a + kv_unit_, st_end_) - lo;
+                for (int sh = 0; sh < nshard_; ++sh)
+                {
+                    Dev &d = shards_[size_t(sh)];
+                    if (st_pos0_ > a)
+                        d.q.ext_oneapi_submit_barrier({d.filled[size_t(slot)]});
+                    if (n <= 0)
+                        continue;
+                    const int64_t at = slot * kv_unit_ + lo - a, t = lo - st_pos0_;
+                    k_kv_append(d.q, d.kb + t, d.vf + t, d.rk, d.rv, n, KD, B, at,
+                                ring_units_ * kv_unit_);
+                    k_send_home(d.q, d.rk + at * KD, l.hk[size_t(sh)] + (lo - kv_res_) * KD,
+                                size_t(n * KD) * 2);
+                    k_send_home(d.q, d.rv + at * KD, l.hv[size_t(sh)] + (lo - kv_res_) * KD,
+                                size_t(n * KD) * 2);
+                }
+            }
+
+            // Everything submitted so far is finished with units [u, u + n).
+            void stage_free(int64_t g, int64_t u, int64_t n)
+            {
+                const int64_t num = g * st_units_ + u;
+                for (auto &d : shards_)
+                {
+                    const auto e = d.q.ext_oneapi_submit_barrier();
+                    for (int64_t i = 0; i < n; ++i)
+                        d.freed[size_t((num + i) % ring_units_)] = e;
+                    d.done = num + n;
+                }
+                stage_pump(ring_units_, g + 1);
+            }
+
             void alloc_scratch()
             {
                 const Config &c = *cfg_;
@@ -3016,15 +3257,10 @@ namespace muse::gpu
                 const int64_t B = block_, ns = nshard_;
                 const int64_t QDs = QD / ns, Is = I / ns, Vs = V / ns;
 
-                // The twin builds cos/sin through the stock f32 chain; reuse
-                // the oracle's builder so the two engines cannot drift on rope.
-                rope_ = muse::build_rope_table(c, max_seq_, false, prec::Dtype::BF16);
-                std::vector<float> cos32(rope_.cos.size()), sin32(rope_.sin.size());
-                for (size_t i = 0; i < rope_.cos.size(); ++i)
-                {
-                    cos32[i] = float(rope_.cos[i]);
-                    sin32[i] = float(rope_.sin[i]);
-                }
+                // one prefill block, or the drafter's whole window plus its block
+                build_rope(rope_, c, std::max(block_, tap_layers_.empty()
+                                                          ? 0
+                                                          : tap_cap_ + spec_block_));
 
                 for (int i = 0; i < nshard_; ++i)
                 {
@@ -3065,9 +3301,13 @@ namespace muse::gpu
                         d.ad = dalloc<float>(i, size_t((wid / 32 + 1) * 16));
                     }
                     d.xfer = dalloc<float>(i, size_t(std::max(B * H, Vs * spec_block_)));
-                    d.pm = dalloc<float>(i, size_t(nq_ * fd_splits_));
-                    d.pl = dalloc<float>(i, size_t(nq_ * fd_splits_));
-                    d.pa = dalloc<float>(i, size_t(nq_ * fd_splits_ * c.head_dim));
+                    if (flash_prefill_ || flash_decode_)
+                    {
+                        const size_t lanes =
+                            size_t(flash::state_groups(nq_, share_, B) * flash::LANES);
+                        d.fs = {dalloc<float>(i, lanes * size_t(flash::DIM)),
+                                dalloc<float>(i, lanes), dalloc<float>(i, lanes)};
+                    }
                     d.taps.assign(tap_layers_.size(), nullptr);
                     for (auto &tap : d.taps)
                     {
@@ -3075,15 +3315,6 @@ namespace muse::gpu
                         d.q.memset(tap, 0, size_t(tap_cap_ * (H / ns)) * 2);
                     }
                     d.peer = dalloc<float>(i, size_t(ns * B * H));
-                    if (flash_prefill_)
-                    {
-                        const int64_t nqs = c.num_attention_heads / ns;
-                        d.fs = dalloc<float>(i, size_t(nqs * fbq_ * fbk_));
-                        d.fp = dalloc<uint16_t>(i, size_t(nqs * fbq_ * fbk_));
-                        d.foacc = dalloc<float>(i, size_t(nqs * fbq_ * c.head_dim));
-                        d.fm = dalloc<float>(i, size_t(nqs * fbq_));
-                        d.fl = dalloc<float>(i, size_t(nqs * fbq_));
-                    }
                     // The GEMM width is bucketed up (see forward_block's NG),
                     // so a block narrower than its bucket feeds the pad
                     // columns of these three to the matrix engines. Their
@@ -3093,10 +3324,6 @@ namespace muse::gpu
                     d.q.memset(d.xb, 0, size_t(B * H) * 2);
                     d.q.memset(d.ob, 0, size_t(B * QDs) * 2);
                     d.q.memset(d.g1b, 0, size_t(B * Is) * 2);
-                    d.rope_cos = dalloc<float>(i, cos32.size());
-                    d.rope_sin = dalloc<float>(i, sin32.size());
-                    d.q.memcpy(d.rope_cos, cos32.data(), cos32.size() * 4);
-                    d.q.memcpy(d.rope_sin, sin32.data(), sin32.size() * 4);
                     d.q.wait();
                 }
                 if (ns > 1 && !p2p_)
@@ -3106,6 +3333,27 @@ namespace muse::gpu
                     if (!host_ring_)
                         die("could not pin the all-reduce staging ring");
                 }
+            }
+
+            // Copy one float across every link, while nothing else is running.
+            //
+            // The driver maps a peer's buffer when it is first read, and that
+            // needs the card's copy engine. If the first read is a whole block's
+            // all-reduce with a layer already queued behind it, the mapping
+            // waits for copies that wait for the mapping, and the card is reset
+            // after five seconds. prewarm() happens to come in gently enough.
+            void map_peers()
+            {
+                if (nshard_ < 2 || !p2p_)
+                    return;
+                const int64_t slot = block_ * cfg_->hidden_size;
+                for (int64_t r = 0; r < nshard_; ++r)
+                    for (int64_t sh = 0; sh < nshard_; ++sh)
+                        if (r != sh)
+                            shards_[size_t(r)]
+                                .q.memcpy(shards_[size_t(r)].peer + sh * slot,
+                                          shards_[size_t(sh)].peer + sh * slot, sizeof(float))
+                                .wait();
             }
 
             // At a full bucket the GEMM can write straight into the exchange
@@ -3188,11 +3436,19 @@ namespace muse::gpu
                             {
                                 const float *src = shards_[size_t(sh)].peer + sh * slot;
                                 float *dst = shards_[size_t(r)].peer + sh * slot;
-                                auto e = shards_[size_t(r)].q.submit(
+                                // while KV is streaming in, take a place in the
+                                // same line rather than fight it for the engine
+                                Dev &to = shards_[size_t(r)];
+                                auto e = (st_units_ ? *to.cq : to.q).submit(
                                     [&](sycl::handler &h) {
                                         // the source shard's pack, expressed as
-                                        // a dependency rather than a host wait
+                                        // a dependency rather than a host wait;
+                                        // our own, because on the copy queue
+                                        // nothing else says that the last sum is
+                                        // done reading what this overwrites
                                         h.depends_on(pk[size_t(sh)]);
+                                        if (st_units_)
+                                            h.depends_on(pk[size_t(r)]);
                                         h.memcpy(dst, src, bytes);
                                     });
                                 if (xfer_serial_)
@@ -3201,7 +3457,11 @@ namespace muse::gpu
                             }
                     if (prof_on_)
                         for (int64_t sh = 0; sh < ns; ++sh)
+                        {
                             shards_[size_t(sh)].q.wait();
+                            if (st_units_)
+                                ev[size_t(sh)].wait();
+                        }
                 }
                 else
                 {
@@ -3387,10 +3647,8 @@ namespace muse::gpu
             }
 
 #if ORACLE_GPU_DNNL
-            // Batched matmul with explicit strides, for the flash tier's two
-            // GEMMs. `bdims`/`bstr` are {batch, rows, cols} triples; a batch
-            // extent of 1 on B broadcasts across A's heads, which is what lets
-            // one call cover every query head against a single shared KV head.
+            // Batched matmul with explicit strides. Dims and strides are
+            // {batch, rows, cols} triples.
             void bmm(int sh, const void *A, dnnl::memory::data_type ta,
                      const std::array<int64_t, 3> &ad, const std::array<int64_t, 3> &as,
                      const void *B, dnnl::memory::data_type tb,
@@ -3416,86 +3674,6 @@ namespace muse::gpu
                 execute_prim(d, it->second, A, B, C);
             }
 
-            // ------------------------------------------------ --flash-prefill
-            //
-            // Attention with the q.k and p.v products on the matrix engines
-            // instead of a sub-group reduction per (query, key).
-            //
-            // THIS IS A DIFFERENT NUMERICAL CONTRACT and that is the whole
-            // point of it being opt-in. The exact kernel folds each key into
-            // the running softmax one at a time, which is what reproduces the
-            // twin. A matrix engine can only be used if the scores for a whole
-            // tile are produced at once, so the max and the sum are taken over
-            // the TILE and the accumulator is rescaled once per tile rather
-            // than once per key. Same function, different summation schedule —
-            // it cannot be bitwise against the eager twin or the flash twin,
-            // and it is gated on the logit envelope instead.
-            //
-            // Measured floor for the GEMMs alone was 0.09 s per forward at
-            // T=2048 against 1.18 s for the exact kernel; this is that 13x
-            // being cashed in, minus the softmax passes.
-            void attention_flash(int sh, const GpuLayer &l, int64_t n, int64_t pos0, int64_t nqs,
-                                 int64_t D, int64_t KD, int64_t ld, int64_t groups, int64_t cap,
-                                 int64_t window, float scaling, int64_t head0)
-            {
-                using dt = dnnl::memory::data_type;
-                Dev &d = shards_[size_t(sh)];
-                const int64_t FBQ = std::min(fbq_, ld), FBK = fbk_;
-                // Every query head in this shard reads the same KV head, so the
-                // K/V operands broadcast across the batch. (Checked at startup;
-                // shards that would span several GQA groups do not take this
-                // path.)
-                const int64_t g = head0 / groups;
-
-                for (int64_t t0 = 0; t0 < n; t0 += FBQ)
-                {
-                    const int64_t rows = std::min(FBQ, n - t0);
-                    // Query rows are rounded up to a bucket and key runs are
-                    // always a full aligned tile, so this tier asks oneDNN for
-                    // a SMALL FIXED SET of matmul shapes instead of one per
-                    // (prompt length, position) pair. Both paddings are
-                    // arithmetically inert — a padded query row carries its own
-                    // independent softmax and is never read back, and a padded
-                    // key is masked to -inf, so its P entry is exactly 0 and
-                    // its V row contributes nothing — and both are what let
-                    // prewarm() claim to have warmed this tier.
-                    const int64_t rowsb = std::min(FBQ, ld - t0);
-                    const int64_t qhi = pos0 + t0 + rows - 1;
-                    const int64_t klo =
-                        window > 0 ? std::max<int64_t>(0, pos0 + t0 - window + 1) : 0;
-
-                    k_fill(d.q, d.fm, nqs * FBQ, -INFINITY);
-                    k_fill(d.q, d.fl, nqs * FBQ, 0.f);
-                    k_fill(d.q, d.foacc, nqs * FBQ * D, 0.f);
-
-                    // Aligned tiles: `cap` is rounded to a multiple of FBK at
-                    // allocation, so an aligned slot plus FBK never crosses the
-                    // ring's wrap point and the GEMM's strides stay honest.
-                    for (int64_t j = klo - (klo % FBK); j <= qhi; j += FBK)
-                    {
-                        const int64_t slot = j % cap;
-
-                        // S[h, rowsb, FBK] = Q[h, rowsb, D] . K[FBK, D]^T
-                        bmm(sh, d.qb + t0, dt::bf16, {nqs, rowsb, D}, {D * ld, 1, ld},
-                            l.kc[size_t(sh)] + slot * KD + g * D, dt::bf16, {1, D, FBK},
-                            {D * KD, 1, KD}, d.fs, {nqs, rowsb, FBK}, {FBQ * FBK, FBK, 1},
-                            false);
-
-                        k_flash_softmax(d.q, d.fs, d.fp, d.foacc, d.fm, d.fl, nqs, rowsb, FBK,
-                                        FBQ, FBK, D, t0, j, pos0, window, scaling);
-
-                        // O[h, rowsb, D] += P[h, rowsb, FBK] . V[FBK, D]
-                        bmm(sh, d.fp, dt::bf16, {nqs, rowsb, FBK}, {FBQ * FBK, FBK, 1},
-                            l.vc[size_t(sh)] + slot * KD + g * D, dt::bf16, {1, FBK, D},
-                            {FBK * KD, KD, 1}, d.foacc, {nqs, rowsb, D}, {FBQ * D, D, 1}, true);
-                    }
-                    // only the live rows reach the residual stream
-                    k_flash_finish(d.q, d.foacc, d.fl, d.of, nqs, rows, FBQ, D, ld, t0);
-                }
-            }
-#endif
-
-#if ORACLE_GPU_DNNL
             // Y[rows, out] = X[rows, in] . W[out, in]^T, everything row-major.
             // The drafter's shapes are small (16 rows), so the layout that
             // matches the reference beats the one tuned for 2048-token GEMMs.
@@ -4161,38 +4339,21 @@ namespace muse::gpu
 
                 // rope over the whole [context ++ block] range, built by the
                 // oracle's own table builder so drafter and target cannot drift
-                muse::Config rc;
-                rc.head_dim = dc.head_dim;
-                rc.rope_theta = dc.rope_theta;
-                rc.max_position_embeddings = dc.max_position_embeddings;
-                const bool shared_rope = D == cfg_->head_dim && dc.rope_theta == cfg_->rope_theta;
-                muse::RopeTable rt;
-                if (!shared_rope)
-                    rt = muse::build_rope_table(rc, max_seq_, false, prec::Dtype::BF16);
-                std::vector<float> c32(rt.cos.size()), s32(rt.sin.size());
-                for (size_t i = 0; i < rt.cos.size(); ++i)
+                if (D != cfg_->head_dim || dc.rope_theta != cfg_->rope_theta)
                 {
-                    c32[i] = float(rt.cos[i]);
-                    s32[i] = float(rt.sin[i]);
+                    muse::Config rc;
+                    rc.head_dim = dc.head_dim;
+                    rc.rope_theta = dc.rope_theta;
+                    rc.max_position_embeddings = dc.max_position_embeddings;
+                    build_rope(drope_, rc, draft_cap_ + dc.block_size);
                 }
                 const int64_t B = dc.block_size, S = draft_cap_ + B;
                 const int64_t tiles = (cfg_->vocab_size / ns + DRAFT_TILE - 1) / DRAFT_TILE;
                 const int64_t padded = q8_asst_ ? std::max<int64_t>(B, 2 * TM) : B;
-                drope_cos_.assign(size_t(ns), nullptr);
-                drope_sin_.assign(size_t(ns), nullptr);
                 dbuf_.assign(size_t(ns), {});
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     const int d = int(sh);
-                    drope_cos_[size_t(sh)] = shared_rope ? shards_[size_t(sh)].rope_cos
-                                                          : dalloc<float>(d, c32.size());
-                    drope_sin_[size_t(sh)] = shared_rope ? shards_[size_t(sh)].rope_sin
-                                                          : dalloc<float>(d, s32.size());
-                    if (!shared_rope)
-                    {
-                        shards_[size_t(sh)].q.memcpy(drope_cos_[size_t(sh)], c32.data(), c32.size() * 4);
-                        shards_[size_t(sh)].q.memcpy(drope_sin_[size_t(sh)], s32.data(), s32.size() * 4);
-                    }
                     DBuf &b = dbuf_[size_t(sh)];
                     b.ctx = dalloc<float>(d, size_t(draft_cap_ * H));
                     b.ctxb = dalloc<uint16_t>(d, size_t(padded * H));
@@ -4290,6 +4451,9 @@ namespace muse::gpu
                 const int64_t Wb = row_bucket(fresh, draft_cap_);
                 const int64_t Sb = row_bucket(fresh + B, draft_cap_ + B);
                 draft_end_ = 0;
+                // the keys this round adds, [n - fresh, n), then the block
+                Rope &rope = drope_.half ? drope_ : rope_;
+                load_rope(rope, n - fresh, fresh + B);
 
                 for (int64_t sh = 0; fresh && sh < ns; ++sh)
                 {
@@ -4325,7 +4489,7 @@ namespace muse::gpu
                     // the block: [anchor, MASK x (B-1)], embedded with the
                     // target's RAW table (not the normed-embedding forward)
                     d.q.memcpy(d.ids, ids.data(), size_t(B) * 4);
-                    k_embed_rm(d.q, embed_[size_t(sh)], d.ids, b.h, B, H);
+                    k_embed_rm(d.q, embed_, d.ids, b.h, B, H);
                 }
 
                 for (int64_t li = 0; li < dc.num_hidden_layers; ++li)
@@ -4351,10 +4515,10 @@ namespace muse::gpu
                                 dc.rms_norm_eps);
                         k_dnorm(d.q, keys, l.k_norm[size_t(sh)], keys, (fresh + B) * nkv, D, D, D,
                                 dc.rms_norm_eps);
-                        k_drope(d.q, b.Q, B, nqs, D, drope_cos_[size_t(sh)],
-                                drope_sin_[size_t(sh)], pos0);
-                        k_drope(d.q, keys, fresh + B, nkv, D, drope_cos_[size_t(sh)],
-                                drope_sin_[size_t(sh)], kbase + kept);
+                        k_drope(d.q, b.Q, B, nqs, D, rope.c[size_t(sh)], rope.s[size_t(sh)],
+                                fresh);
+                        k_drope(d.q, keys, fresh + B, nkv, D, rope.c[size_t(sh)],
+                                rope.s[size_t(sh)], 0);
                         if (dc.sliding_window > 0)
                             k_draft_cache(d.q, b.K, b.V, l.cached_k[size_t(sh)], l.cached_v[size_t(sh)],
                                           kbase, W, kept, draft_cap_, KD);
@@ -4434,6 +4598,67 @@ namespace muse::gpu
                 return out;
             }
 
+            // ------------------------------- --flash-prefill, --flash-decode
+            //
+            // THIS IS A DIFFERENT NUMERICAL CONTRACT, which is why both are
+            // opt-in. The exact kernel folds one key at a time into the running
+            // softmax, and that is what reproduces the twin. The matrix engines
+            // want the scores of 16 keys at once, and a decode step wants its
+            // keys cut into slices that run side by side: the same function,
+            // summed in another order, and gated on the logit envelope instead.
+            //
+            // It does not depend on where the rows are, though. What is in VRAM
+            // goes in one launch and the rest a group of staged units at a time,
+            // and the kernel picks up exactly where the last launch left off.
+            void attention_flash(const GpuLayer &l, int64_t g, int64_t n, int64_t pos0,
+                                 int64_t ld, int64_t window, float scaling)
+            {
+                const int64_t KD = kv_width(), end = pos0 + n, vram = std::min(end, l.res);
+                std::vector<flash::Block> b;
+                for (auto &d : shards_)
+                    b.push_back({d.qb, d.of, n, ld, nq_, share_, pos0, window, scaling});
+                bool fresh = true;
+                const auto run = [&](int64_t from, int64_t to, const auto &rows_of) {
+                    for (int sh = 0; sh < nshard_; ++sh)
+                    {
+                        flash::Keys keys = rows_of(size_t(sh));
+                        // An unsharded cache holds every KV head, and this
+                        // shard's queries start partway into them.
+                        const int64_t kv0 =
+                            kv_split_ == 1 ? sh * nq_ / cfg_->kv_groups() * flash::DIM : 0;
+                        keys.k += kv0;
+                        keys.v += kv0;
+                        flash::attend(shards_[size_t(sh)].q, b[size_t(sh)],
+                                      shards_[size_t(sh)].fs, keys, from, to, fresh);
+                    }
+                    fresh = false;
+                };
+
+                // Keep the bus busy while the resident rows are read.
+                if (end > l.res)
+                    stage_pump(ring_units_, g + 1);
+                if (const int64_t from = b[0].first(); from < vram)
+                    run(from, vram, [&](size_t sh) {
+                        return flash::Keys{l.kc[sh], l.vc[sh], KD, std::min(l.cap, l.res),
+                                           from % l.cap};
+                    });
+                for (int64_t u = 0, m; end > l.res && u < st_units_; u += m)
+                {
+                    m = std::min(STAGE_GROUP, st_units_ - u);
+                    for (int64_t i = 0; i < m; ++i)
+                        stage_wait(g, u + i, ld);
+                    const int64_t from = l.res + u * kv_unit_;
+                    run(from, std::min(from + m * kv_unit_, end), [&](size_t sh) {
+                        return flash::Keys{shards_[sh].rk, shards_[sh].rv, KD,
+                                           ring_units_ * kv_unit_,
+                                           (g * st_units_ + u) % ring_units_ * kv_unit_};
+                    });
+                    stage_free(g, u, m);
+                }
+                for (int sh = 0; sh < nshard_; ++sh)
+                    flash::finish(shards_[size_t(sh)].q, b[size_t(sh)], shards_[size_t(sh)].fs);
+            }
+
             // -------------------------------------------------------- forward
 
             // `block_ids` points at this block's tokens, not at the whole
@@ -4462,20 +4687,24 @@ namespace muse::gpu
                 // a verification block shouldn't stride by the prefill chunk.
                 const int64_t B = prefill_bucket(n, block_), NG = B;
                 draft_end_ = std::min(draft_end_, pos0);
+                place_kv();
+                stage_begin(pos0, pos0 + n);
+                const auto pace = pace_for(B);
+                load_rope(rope_, pos0, n);
 
                 std::vector<int32_t> h_ids(static_cast<size_t>(n));
                 for (int64_t t = 0; t < n; ++t)
                     h_ids[size_t(t)] = int32_t(block_ids[t]);
 
-                // Every shard builds the whole residual stream itself. That is
-                // what the replicated embedding table buys: no broadcast, and
-                // every replicated op downstream (the norms) is computed from
-                // identical inputs and so stays identical by construction.
+                // Every shard builds the whole residual stream itself, reading
+                // the one embedding table: no broadcast, and every replicated op
+                // downstream (the norms) is computed from identical inputs and so
+                // stays identical by construction.
                 for (int64_t sh = 0; sh < ns; ++sh)
                 {
                     Dev &d = shards_[size_t(sh)];
                     d.q.memcpy(d.ids, h_ids.data(), size_t(n) * 4);
-                    k_embed(d.q, embed_[size_t(sh)], d.ids, d.h, n, H, B);
+                    k_embed(d.q, embed_, d.ids, d.h, n, H, B);
                     k_rmsnorm_f32(d.q, d.h, d.h, n, H, B, c.rms_norm_eps);
                 }
                 // vision features replace the embedding at the image/video
@@ -4500,6 +4729,7 @@ namespace muse::gpu
                 }
                 trace(0, "embed", n, B);
 
+                int64_t global = 0; // global layers seen so far
                 for (int64_t li = 0; li < c.num_hidden_layers; ++li)
                 {
                     const GpuLayer &l = layers_[size_t(li)];
@@ -4540,92 +4770,35 @@ namespace muse::gpu
                                        NK::Weightless);
                         k_scale_bf16(d.q, d.qb, QDs, n, B, qk_scale);
                         if (use_rope)
-                            k_rope(d.q, d.qb, d.kb, n, nqs, nkv, D, B, d.rope_cos, d.rope_sin,
-                                   pos0);
-                        k_kv_append(d.q, d.kb, d.vf, l.kc[size_t(sh)], l.vc[size_t(sh)], n, KD, B,
-                                    pos0, l.cap);
+                            k_rope(d.q, d.qb, d.kb, n, nqs, nkv, D, B, rope_.c[size_t(sh)],
+                                   rope_.s[size_t(sh)], 0);
+                        // rows past l.res join their staged unit in stage_wait()
+                        if (pos0 < l.res)
+                            k_kv_append(d.q, d.kb, d.vf, l.kc[size_t(sh)], l.vc[size_t(sh)],
+                                        std::min(n, l.res - pos0), KD, B, pos0, l.cap);
                     }
                     toc(S_NORM);
 
                     tic();
-                    for (int64_t sh = 0; sh < ns; ++sh)
-                    {
-                        Dev &d = shards_[size_t(sh)];
-                        // An unsharded cache needs the global Q-head offset;
-                        // a sharded one starts with this shard's first group.
-                        const int64_t head0 = kv_split_ == 1 ? sh * nqs : 0;
-#if ORACLE_GPU_DNNL
-                        if (n > 1 && flash_prefill_)
-                            attention_flash(int(sh), l, n, pos0, nqs, D, KD, B, groups, l.cap,
-                                            window, scaling, head0);
-                        else
-#endif
-                            if (n > 1 && tiled_attn_)
-                            k_attention_tiled(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.of,
-                                              n, nqs, D, KD, B, pos0, groups, l.cap, window,
-                                              scaling, head0, attn_bq_, attn_bk_);
-                        else if (n == 1 && flash_decode_ && pos0 + 1 > fd_min_ctx_)
+                    if (n > 1 ? flash_prefill_ : flash_decode_)
+                        attention_flash(l, global, n, pos0, B, window, scaling);
+                    else
+                        for (int64_t sh = 0; sh < ns; ++sh)
                         {
-                            // split by shape only (context length), never by a
-                            // runtime measurement, so a rerun cannot pick
-                            // differently
-                            const int64_t total =
-                                window > 0 ? std::min<int64_t>(pos0 + 1, window) : pos0 + 1;
-                            const int64_t nsp = std::min<int64_t>(
-                                fd_splits_, (total + fd_kps_ - 1) / fd_kps_);
-                            const int64_t nspc = std::max<int64_t>(1, nsp);
-                            // HPG heads share one KV load. Valid only while
-                            // every head in a group reads the same KV head,
-                            // which needs HPG to divide both the shard's head
-                            // count and the GQA ratio.
-                            if (fd_hpg_ >= 8 && nqs % 8 == 0 && groups % 8 == 0)
-                                k_attn_decode_split_g<8>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (fd_hpg_ >= 4 && nqs % 4 == 0 && groups % 4 == 0)
-                                k_attn_decode_split_g<4>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (fd_hpg_ >= 2 && nqs % 2 == 0 && groups % 2 == 0)
-                                k_attn_decode_split_g<2>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (D == 4 * SG && fd_kpi_ >= 4)
-                                k_attn_decode_split<4, 4, false>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (D == 4 * SG)
-                                k_attn_decode_split<1, 4, false>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (D == 2 * SG)
-                                k_attn_decode_split<1, 2, false>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            else if (D == SG)
-                                k_attn_decode_split<1, 1, false>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
+                            Dev &d = shards_[size_t(sh)];
+                            // An unsharded cache needs the global Q-head offset;
+                            // a sharded one starts with this shard's first group.
+                            const int64_t head0 = kv_split_ == 1 ? sh * nqs : 0;
+                            if (n > 1 && tiled_attn_)
+                                k_attention_tiled(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)],
+                                                  d.of, n, nqs, D, KD, B, pos0, groups, l.cap,
+                                                  window, scaling, head0, attn_bq_, attn_bk_);
                             else
-                                k_attn_decode_split<1, 1, true>(
-                                    d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.pm, d.pl,
-                                    d.pa, nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                    head0, nspc);
-                            k_attn_decode_combine(d.q, d.pm, d.pl, d.pa, d.of, nqs, D, B,
-                                                  std::max<int64_t>(1, nsp));
+                                k_attention(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.of,
+                                            n, nqs, D, KD, B, pos0, groups, l.cap, window,
+                                            scaling, head0);
                         }
-                        else
-                            k_attention(d.q, d.qb, l.kc[size_t(sh)], l.vc[size_t(sh)], d.of, n,
-                                        nqs, D, KD, B, pos0, groups, l.cap, window, scaling,
-                                        head0);
-                    }
+                    global += !sliding;
                     toc(S_ATTN);
 
                     tic();
@@ -4639,6 +4812,7 @@ namespace muse::gpu
                     tic();
                     all_reduce(n, B);
                     toc(S_XFER);
+                    stage_pump(pace.first, int64_t(globals_.size()));
                     tic();
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
@@ -4663,6 +4837,7 @@ namespace muse::gpu
                     tic();
                     all_reduce(n, B);
                     toc(S_XFER);
+                    stage_pump(pace.second, int64_t(globals_.size()));
                     tic();
                     for (int64_t sh = 0; sh < ns; ++sh)
                     {
@@ -4987,49 +5162,7 @@ namespace muse::gpu
             int64_t spec_block_ = 1; // widest all-row head (the drafter's block_size)
             bool tiled_attn_ = true;
             bool flash_decode_ = false;
-            // Split-K decode attention: how many key-slices to cut the range
-            // into, and how many keys each slice walks. ONE SUB-GROUP PER
-            // SLICE, so `nq_ * nsp` is the entire grid — and that is the whole
-            // story of this tier's performance. A 512-key slice gives 8 slices
-            // at 4K context and 16 query heads, i.e. 128 work-groups of 32
-            // lanes: ~6% of the card, with a dependent chain (load, dot,
-            // sub-group reduce, exp, fma) per key and nothing to hide its
-            // latency behind. A 64-key slice gives 64 slices, and decode at
-            // 4K went 10.22 -> 15.71 tok/s. Measured across depths:
-            //
-            //   context   512-key slices   64-key slices
-            //     2 048        10.31           15.80
-            //     4 096        10.22           15.71
-            //    16 384        10.02           14.85
-            //    65 536         7.53           12.79
-            //
-            // Then the accumulators moved from private memory to registers
-            // (see NA in the kernel) and the balance moved with them: the
-            // slice is no longer latency-bound, so per-work-group overhead
-            // matters more than occupancy and the best slice grew back to 128
-            // keys with a 128-slice cap.
-            //
-            //   context   64-key/256 cap   128-key/128 cap
-            //    16 384       16.28            16.42
-            //    65 536       14.76*           15.65      (*64-key/64 cap)
-            //
-            // Both are overridable from the environment because the right
-            // value is a measurement, not a principle.
-            int64_t fd_splits_ = 128, fd_kps_ = 128, fd_min_ctx_ = 1024, nq_ = 1;
-            // Query heads per work-group in the split-K decode kernel.
-            //
-            // 1, and that is a MEASURED result rather than a default nobody
-            // tried. The GQA ratio is 16:1, so every query head in a shard
-            // reads the same KV rows, and loading them once for HPG heads
-            // looked like an obvious 8x cut in KV traffic. It is slower:
-            // 14.98 -> 14.78 -> 14.03 tok/s at 16 384 for HPG 1, 2, 4. The KV
-            // re-read is evidently already being served by L2, and what the
-            // grouped form actually adds is HPG sub-group reductions per key
-            // plus HPG*(2+na) live floats of state. The kernel stays behind
-            // MUSE_GPU_FD_HPG because the negative result is worth keeping.
-            int64_t fd_hpg_ = 1;
-            // Keys per iteration in the split-K decode kernel (see KPI there).
-            int64_t fd_kpi_ = 4;
+            int64_t nq_ = 1, share_ = 1; // query heads per shard, and per KV head read
             int64_t tap_cap_ = 0;
             bool flash_prefill_ = false;
             // ---- DFlash drafter state (empty until bind_drafter) ----
@@ -5040,7 +5173,7 @@ namespace muse::gpu
             std::vector<DLayer> dlayers_;
             std::vector<std::vector<uint16_t *>> enc_; // [shard][tap] col-sharded fc block
             std::vector<uint16_t *> enc_norm_, dfinal_norm_;
-            std::vector<float *> drope_cos_, drope_sin_;
+            Rope rope_, drope_; // drope_ stays empty while it equals the target's
             std::vector<int64_t> tap_layers_;
             bool q8_ = false, q8_asst_ = false, q8_blockdot_ = false;
             int64_t deq_cap_ = 0;
@@ -5083,7 +5216,27 @@ namespace muse::gpu
             std::vector<VBuf> vbuf_;
             std::vector<float> vfeat_;
             std::vector<int64_t> vpos_at_;
-            int64_t fbq_ = 512, fbk_ = 512;
+            // ---- KV placement and staging (see "KV in system RAM") ----
+            std::vector<int64_t> globals_; // the layers whose cache grows
+            bool kv_placed_ = false;
+            int64_t kv_res_ = 0;           // their leading rows held in VRAM
+            int64_t kvhost_ = 0, kvring_ = 0, staged_bytes_ = 0;
+            int64_t kv_unit_ = 8192;       // rows per ring unit: 4 MiB of K and V
+            // 160 MiB per shard: what the bus delivers while a verification
+            // block is busy with everything but staged rows.
+            int64_t ring_units_ = 40;
+            // Ring units the bus carries in one layer's time, by block width, as
+            // measured by pace_stream(). It moves bytes earlier or later and
+            // nothing else. Empty means nothing is sent ahead, which is slower
+            // and just as correct.
+            std::map<int64_t, double> pace_;
+            // Left free by KV_AUTO: prewarm() is still to come, and an allocation
+            // the driver has to make later must not fail. KV_VRAM settles for
+            // half before it gives up.
+            int64_t kv_reserve_ = int64_t(256) << 20;
+            std::vector<int64_t> dev_bytes_; // allocated so far, per card
+            int64_t st_pos0_ = 0, st_end_ = 0, st_units_ = 0;
+            std::vector<Rings> saved_; // by slot, see save_rings()
             float *host_ring_ = nullptr; // pinned staging, ns * block * H floats
             bool xfer_serial_ = false;   // MUSE_GPU_XFER=serial: one leg at a time
             const char *trace_dir_ = nullptr;
@@ -5114,10 +5267,10 @@ namespace muse::gpu
             int64_t wbytes_ = 0, kvbytes_ = 0;
             std::vector<Dev> shards_;
             std::vector<GpuLayer> layers_;
-            std::vector<uint16_t *> embed_, final_norm_;
+            uint16_t *embed_ = nullptr; // [vocab, hidden] bf16, pinned system RAM
+            std::vector<uint16_t *> final_norm_;
             std::vector<QW> lm_head_;
             std::vector<uint16_t> stage_; // host gather buffer for column shards
-            muse::RopeTable rope_;
             std::vector<float> host_stage_;
             std::vector<std::pair<void *, int>> owned_;
             Timings tim_;
@@ -5127,6 +5280,7 @@ namespace muse::gpu
 
     std::vector<DeviceInfo> enumerate_devices()
     {
+        want_sysman();
         std::vector<DeviceInfo> out;
         try
         {

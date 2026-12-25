@@ -4,7 +4,7 @@ architecture at toy dimensions, saved through transformers itself so the
 on-disk layout (nested config, model.language_model.* names, untied lm_head,
 bf16 storage) matches the released checkpoint.
 
-Three models, matching docs/plan.md Phase 1:
+Four models, the first three matching docs/plan.md Phase 1:
 
   tiny_text    4 layers [sliding, sliding, sliding, full], H=64, D=16,
                2 q heads / 1 kv head, I=128, V=512, window 8. Exercises the
@@ -16,6 +16,11 @@ Three models, matching docs/plan.md Phase 1:
                plus the adapter and projection.
   tiny_dflash  a 2-layer DFlash drafter over tiny_text, block_size 4,
                target_layer_ids [0, 2].
+  tiny_wide    tiny_text's width with the 30B's attention: 32 q heads / 2 kv
+               heads, D=128, 1M positions, over 8 layers (two of them full),
+               window 40. The GPU's flash attention and its KV cache in system
+               RAM run on this shape and on nothing smaller. tiny_dflash
+               drafts for it too.
 
 Do not debug the 30B checkpoint: the oracle reaches agreement here first.
 """
@@ -128,8 +133,14 @@ def vision_config(layers=4):
     )
 
 
-def build_full(with_vision: bool, layers: int):
-    tc = text_config(layers)
+def wide_config():
+    tc = text_config(layers=8)
+    tc.update(num_attention_heads=32, num_key_value_heads=2, head_dim=128,
+              max_position_embeddings=1 << 20, sliding_window=40)
+    return tc
+
+
+def build_full(with_vision: bool, tc: dict):
     vc = vision_config()
     cfg = MuseGlimmerConfig(
         text_config=tc,
@@ -208,23 +219,26 @@ def save(model, out):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--out", default="tiny", help="parent directory for the three models")
+    p.add_argument("--out", default="tiny", help="parent directory for the models")
     p.add_argument("--seed", type=int, default=1234)
     p.add_argument("--which", default="all",
-                   choices=["all", "text", "vision", "dflash"])
+                   choices=["all", "text", "vision", "dflash", "wide"])
     a = p.parse_args()
 
     if a.which in ("all", "text"):
         torch.manual_seed(a.seed)
-        save(build_full(with_vision=False, layers=4), os.path.join(a.out, "tiny_text"))
+        save(build_full(with_vision=False, tc=text_config()), os.path.join(a.out, "tiny_text"))
     if a.which in ("all", "vision"):
         torch.manual_seed(a.seed + 1)
         d = os.path.join(a.out, "tiny_vision")
-        save(build_full(with_vision=True, layers=4), d)
+        save(build_full(with_vision=True, tc=text_config()), d)
         save_processor(d, vision_config())
     if a.which in ("all", "dflash"):
         torch.manual_seed(a.seed + 2)
         save(build_dflash(), os.path.join(a.out, "tiny_dflash"))
+    if a.which in ("all", "wide"):
+        torch.manual_seed(a.seed + 3)
+        save(build_full(with_vision=False, tc=wide_config()), os.path.join(a.out, "tiny_wide"))
 
 
 if __name__ == "__main__":

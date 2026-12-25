@@ -42,8 +42,8 @@ methodology and the traps found along the way are in
 | 4 | GGUF ingest | ⬜ |
 | 5 | DFlash drafter in the oracle | ✅ |
 | 6 | vision tower + projector | ✅ · pixel ingestion ⬜ |
-| 7–8 | SYCL engine, dual-GPU tensor parallelism | ✅ 28 GPU gates green |
-| 9 | serving frontend | ✅ 41 offline + 30 live gates green |
+| 7–8 | SYCL engine, dual-GPU tensor parallelism | ✅ 42 GPU gates green |
+| 9 | serving frontend | ✅ 59 offline + 39 live gates green |
 | 10 | DFlash speculative serving | ✅ 15 → 98 tok/s |
 | 11 | benchmark sweep vs llama.cpp | ✅ BF16 12/12, Q8 9/12 + 2 ties [comparison.md](docs/comparison.md) |
 
@@ -94,10 +94,10 @@ hf download meta-models/Muse-Glimmer-1.5-30B-assistant
 ./build.sh                                # oracle + SYCL engine + the .so
 source /opt/intel/oneapi/setvars.sh
 
-ZES_ENABLE_SYSMAN=1 .venv/bin/python -m serve.server \
+.venv/bin/python -m serve.server \
     --model meta-models/Muse-Glimmer-1.5-30B \
     --assistant meta-models/Muse-Glimmer-1.5-30B-assistant --q8-assistant \
-    --gpus 2 --max-seq 65536 --vision cpu --port 8123
+    --gpus 2 --vision cpu --port 8123
 
 curl localhost:8123/v1/chat/completions -H 'content-type: application/json' \
   -d '{"messages":[{"role":"user","content":"What is the capital of France?"}]}'
@@ -111,9 +111,18 @@ strength` control, prefix reuse across turns, cancellation, auth, CORS,
 with `--no-thinking`. For 1.0 use the original repo IDs above, without `1.5-`
 in **both** names.
 
-On two B70s, 1.5 BF16 measured **2,442 tok/s prefill** at 2,048 tokens and
-**18.37 tok/s plain decode**. Adding the Q8 DFlash-2 assistant gave **98 tok/s
-on code**, 157 on a list of primes and 22 on a story (greedy, no thinking).
+The context is the model's whole **1,048,576 tokens**, for the BF16 target with its
+drafter and vision. The part of the KV cache that grows with it fills whatever VRAM
+is left, 642,048 positions here, and continues in system RAM, where the cards
+stream it from; where a row lives does not change one bit of any answer. All of it
+pins 10 GiB of RAM. A 1,039,954-token prompt with six needles in it answered six of
+six questions: 18 minutes to read, then 2 seconds a question. See [KV cache in
+system RAM](docs/gpu.md#kv-cache-in-system-ram---kv-resident).
+
+On two B70s, 1.5 BF16 measured **2,540 tok/s prefill** at 2,048 tokens and
+**18.35 tok/s plain decode**, still 17.5 behind 131,072 tokens. Adding the Q8
+DFlash-2 assistant gave **98 tok/s on code**, 143 on a list of primes and 24 on a
+story (greedy, no thinking).
 See [measurements and prompts](VERIFICATION.md#glimmer-15-on-two-arc-pro-b70s)
 and [serving options](docs/serving.md).
 
@@ -135,9 +144,10 @@ The 1.0 and 1.5 targets share a 29.6 B parameter dense causal transformer with a
 | drafter | `-assistant`: DFlash-2 (1.5) or DFlash (1.0), 5 layers, 16-token blocks |
 
 Weights load from Hugging Face safetensors. With CPU vision, BF16
-text weights take 27.2 GiB/card. The two cards split the two KV heads, so
-the global cache grows by 6.5 KiB/token/card. The checkpoint's context length
-is not a promise that every weight tier fits it; see [capacity](docs/serving.md#capacity-and-failing-at-startup).
+text weights take 24.7 GiB/card, and the 2.5 GiB embedding table stays in system
+RAM. The two cards split the two KV heads, so the global cache grows by 6.5
+KiB/token/card; see [capacity](docs/serving.md#capacity-and-failing-at-startup)
+for how much of it each weight tier keeps on the cards.
 
 ## References
 

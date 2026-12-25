@@ -83,6 +83,7 @@ extern "C"
         int prewarm;
         int seal;
         int verbose;
+        int64_t kv_resident; // muse::gpu::KvResident, or a position count
     };
 
     const char *muse_last_error(void)
@@ -105,6 +106,7 @@ extern "C"
             e.gpus = o->gpus;
             e.shards = o->shards;
             e.max_seq = o->max_seq;
+            e.kv_resident = o->kv_resident;
             e.block = o->chunk;
             e.q8 = o->q8 != 0;
             e.q8_assistant = o->q8_assistant != 0;
@@ -215,6 +217,21 @@ extern "C"
         });
     }
 
+    // For rewinds deeper than the sliding rings go back: put them aside at the
+    // current length (1, or 0 if there is no system RAM for the slot), and
+    // return to where a slot was saved. See Engine::save_rings().
+    int muse_save_rings(void *h, int slot)
+    {
+        MUSE_GUARD(-1, { return static_cast<Ctx *>(h)->eng->save_rings(slot) ? 1 : 0; });
+    }
+    int muse_load_rings(void *h, int slot)
+    {
+        MUSE_GUARD(-1, {
+            static_cast<Ctx *>(h)->eng->load_rings(slot);
+            return 0;
+        });
+    }
+
     // Free VRAM per CARD, or 0 when the driver will not say (no SYSMAN).
     int64_t muse_free_mem(void *h, int dev)
     {
@@ -222,6 +239,18 @@ extern "C"
             const auto v = static_cast<Ctx *>(h)->eng->free_mem();
             return (dev >= 0 && size_t(dev) < v.size()) ? v[size_t(dev)] : 0;
         });
+    }
+
+    // Where the global layers' cache ended up. Order: positions, resident
+    // positions, VRAM bytes, system-RAM bytes, staging-ring bytes.
+    void muse_kv_placement(void *h, int64_t *out)
+    {
+        const auto p = static_cast<Ctx *>(h)->eng->kv_placement();
+        out[0] = p.positions;
+        out[1] = p.resident;
+        out[2] = p.vram_bytes;
+        out[3] = p.host_bytes;
+        out[4] = p.ring_bytes;
     }
 
     // Append `n` ids at the current cache length and return the LAST row's
